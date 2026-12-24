@@ -384,6 +384,35 @@ def _has_shape(g) -> bool:
     return isinstance(g, dict) and g.get("type") in ("Polygon", "MultiPolygon", "GeometryCollection")
 
 
+# A VTEC code, "/O.CON.KPHI.FL.W.0026.000000T0000Z-000000T0000Z/": the action, then the
+# start and the end of the event; an end of zeros is NWS's "until further notice".
+_VTEC_RE = re.compile(r"^/[A-Z]\.([A-Z]{3})\..*-(\d{6}T\d{4}Z)/$")
+_VTEC_OPEN = "000000T0000Z"
+_VTEC_OVER = ("CAN", "UPG")         # cancelled; replaced by another product
+
+
+def _alert_end(props: dict, params) -> Tuple[Optional[datetime], bool]:
+    """``(end, open-ended)``: when the alert ends, None when it has no end or gives none.
+
+    ``ends`` is the end, except for a cancelled or replaced alert: NWS sends that as a new
+    message (often of type Alert) which keeps the old ``ends``, but the event was over when
+    it was sent. ``expires`` is when the message expires. That ends a product without
+    ``ends``, such as a statement, but not an open-ended one (a river Flood Warning, a
+    Hurricane Warning: "until further notice"), whose message is renewed twice a day and can
+    expire before the event even starts."""
+    codes = [m.groups() for m in map(_VTEC_RE.match, _param_values(params, "VTEC")) if m]
+    if codes and all(action in _VTEC_OVER for action, _ in codes):
+        sent = util.parse_iso(props.get("sent"))
+        if sent is not None:
+            return sent, False
+    end = util.parse_iso(props.get("ends"))
+    if end is not None:
+        return end, False
+    if any(until == _VTEC_OPEN for _, until in codes):
+        return None, True
+    return util.parse_iso(props.get("expires")), False
+
+
 def normalize(feature: dict) -> dict:
     """One GeoJSON alert feature -> AlertRec (see DESIGN.md). Pure: no network, never
     raises on missing keys — the feed occasionally omits ``ends``, ``instruction``,
@@ -403,6 +432,7 @@ def normalize(feature: dict) -> dict:
     ends = _text_or_none(props.get("ends"))
     expires = _text_or_none(props.get("expires"))
     params = props.get("parameters")
+    end_dt, open_ended = _alert_end(props, params)
     headlines = _param_values(params, "NWSheadline")
     return {
         "id": _id_text(props.get("id"), feature.get("id")),
@@ -428,7 +458,8 @@ def normalize(feature: dict) -> dict:
         "onset": _text_or_none(props.get("onset")),
         "ends": ends,
         "expires": expires,
-        "end_dt": util.parse_iso(ends) or util.parse_iso(expires),
+        "end_dt": end_dt,
+        "open_ended": open_ended,
         "affected_zone_urls": zone_urls,
         "affected_zone_ids": _zone_ids(zone_urls),
         "geometry": geometry,
@@ -455,9 +486,9 @@ def sort_alerts(alerts: Optional[Iterable[dict]]) -> list:
 
 # ---- the active feed -----------------------------------------------------------------
 def _is_live(rec: dict, now: datetime) -> bool:
-    """Actual Alert/Update messages that have not ended. Cancel/Expire messages, tests
-    and exercises are dropped here; an alert with neither ``ends`` nor ``expires`` is
-    kept (rare, but "no end given" must not read as "already over")."""
+    """Actual Alert/Update messages that have not ended (``_alert_end``). Cancel/Expire
+    messages, tests and exercises are dropped here; an alert without an end is kept while
+    the feed lists it ("until further notice", or no time given, is not "already over")."""
     if rec.get("status") != "Actual":
         return False
     if rec.get("message_type") not in ("Alert", "Update"):
@@ -559,7 +590,7 @@ def fetch_active(cfg, cache) -> dict:
             kept.append(rec)
         else:
             log.debug("dropping %s (%s/%s, ends %s)", rec.get("event"), rec.get("status"),
-                      rec.get("message_type"), rec.get("ends") or rec.get("expires"))
+                      rec.get("message_type"), rec.get("end_dt"))
     out["alerts"] = sort_alerts(kept)
     if unread:
         out["count_unread"] = unread

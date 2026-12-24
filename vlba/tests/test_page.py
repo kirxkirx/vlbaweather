@@ -144,6 +144,24 @@ class _Checker(HTMLParser):
             self.errors.append("unbalanced </%s>" % tag)
 
 
+def test_an_open_ended_warning_holds_until_further_notice(cfg, run):
+    """Until 2026-12-24 the expiry of NWS's message, which can lie before the start of the warning,
+    was shown as the end of a warning that has none."""
+    warning = _alert(ends=None, end_dt=None, open_ended=True, onset="2026-10-09T00:00:00+00:00",
+                     expires="2026-10-08T20:00:00+00:00")
+    run["alerts"]["alerts"] = run["sites"][0]["alerts_at"] = [warning]
+    html = page.render_html(cfg, run)
+    assert html.count("from Thu Oct 8 18:00 MDT until further notice") == 2         # the banner, the card
+    assert "Thu Oct 8 14:00 MDT" not in html
+    warning["onset"] = "2026-10-08T12:00:00+00:00"
+    html = page.render_html(cfg, run)
+    assert html.count("until further notice") == 2 and "Thu Oct 8 14:00 MDT" not in html
+    # without NWS's code for it: an expiry before the start is no end either
+    warning.update(onset="2026-10-09T00:00:00+00:00", open_ended=False)
+    html = page.render_html(cfg, run)
+    assert html.count("from Thu Oct 8 18:00 MDT (no end time given)") == 2 and "Thu Oct 8 14:00 MDT" not in html
+
+
 def test_page_renders_the_layout(cfg, run):
     html = page.render_html(cfg, run)
     assert "could not be rendered" not in html and "Page generation failed" not in html

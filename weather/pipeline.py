@@ -353,10 +353,11 @@ def _radar_not_applicable() -> Dict[str, Any]:
     return d
 
 
-def _load_radar(cfg, cache, run: dict, skip_radar: bool) -> Dict[str, Any]:
+def _load_radar(cfg, cache, run: dict, skip_radar: bool, load=None) -> Dict[str, Any]:
     """The MRMS frame for this run, or a not-ok dict saying why there is none. A deliberate
     skip is not an error: the maps are still drawn (basemap + alerts) and labelled. When no
-    site's map reaches the MRMS grid, nothing is fetched (``not_applicable``)."""
+    site's map reaches the MRMS grid, nothing is fetched (``not_applicable``). ``load``: what
+    gets the frame, ``radar.load_frame`` unless given (``vlba.frames.load`` returns the same)."""
     if not _maps_reach_mrms(cfg):
         log.info("radar frame not loaded: no site's map reaches the MRMS grid (contiguous US)")
         return _radar_not_applicable()
@@ -375,7 +376,7 @@ def _load_radar(cfg, cache, run: dict, skip_radar: bool) -> Dict[str, Any]:
             # run degraded for it (--skip-radar, a one-off, stays a reported problem)
             d["disabled"] = True
         return d
-    res = _source(run, "radar frame", _radar_fallback, radar.load_frame, cfg, cache)
+    res = _source(run, "radar frame", _radar_fallback, load or radar.load_frame, cfg, cache)
     if res.get("ok"):
         ts = res.get("ts")
         log.info("radar frame %s%s", ts.strftime("%H:%MZ") if ts else "?",

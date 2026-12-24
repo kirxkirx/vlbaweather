@@ -8,9 +8,9 @@ alert feed and zone outlines, the MRMS frame, and the per-site NWS products. One
 
 1. lock, budget, log the sites, the alert areas and the warning products of the verdict;
 2. the active NWS alerts (once) and the outlines of zone-based ones;
-3. the latest MRMS frame (once; skipped when no site's map reaches the MRMS grid) and,
-   where a ring shows an echo, the frames before it that a confirmation needs (each
-   fetched once, for all sites; repeats of the same radar scan passed over);
+3. the latest MRMS frame (once, from NOAA or IEM; skipped when no site's map reaches the
+   MRMS grid) and, where a ring shows an echo, the frames before it that a confirmation
+   needs (each fetched once, for all sites; repeats of the same radar scan passed over);
 4. GLM lightning: the granules of the last ``VLBA_GLM_WINDOW_MIN`` minutes from GOES-East
    and GOES-West (once; both satellites, every site uses the ones that see it);
 5. per antenna: point metadata, observation (plus the station's distance and height
@@ -48,9 +48,8 @@ if HERE not in sys.path:
 
 from weather import pipeline as mwp                     # noqa: E402  the base generator's run steps
 from weather import alerts, geo, http, nws, sun, util   # noqa: E402
-from weather import radar as wradar                     # noqa: E402
 from weather.config import parse_sites                  # noqa: E402
-from vlba import decision, glm, gridpoint, maps, mrms, nwsradar, page, radarcheck   # noqa: E402
+from vlba import decision, frames, glm, gridpoint, maps, mrms, nwsradar, page, radarcheck   # noqa: E402
 from vlba.config import VlbaConfig, parse_event_names   # noqa: E402
 from vlba.sites import site_elevation_m                 # noqa: E402
 
@@ -720,13 +719,14 @@ def _in_mrms_grid(cfg, site: dict, frame=None) -> bool:
 
 
 def _radar_coverage(cfg, run: dict, domain: str, frame_ts, sites: List[dict], what: str,
-                    reused: bool = False) -> Dict[str, Any]:
+                    reused: bool = False, file: Optional[dict] = None) -> Dict[str, Any]:
     """The radar coverage of the sites' rings in MRMS's own file of the frame's time
     (``vlba.mrms.coverage``; ``reused``: the frame is a copy reused after a failed fetch, for
-    which no older file may stand in), kept in ``run["radar_coverage"][domain]``; failing is a
-    problem of the run."""
+    which no older file may stand in; ``file``: the file the frame was made from, which needs
+    no second download), kept in ``run["radar_coverage"][domain]``; failing is a problem of
+    the run."""
     cov = _step(run, what, mrms.coverage, cfg, domain, frame_ts, sites, float(cfg.radar_km),
-                allow_older=not reused)
+                allow_older=not reused, got=file)
     if not isinstance(cov, dict):
         err = run["errors"][-1] if cov is None and run["errors"] else "%s returned no result" % what
         cov = {"ok": False, "error": err, "domain": domain, "ts": None, "url": None, "sites": {}}
@@ -812,7 +812,7 @@ def _earlier_mrms(cfg, run: dict, frame_res: dict, sites: List[dict]) -> Dict[st
     """For every site whose ring shows an echo in the newest MRMS frame, the ring checks of
     the frames before it, ``cfg.radar_trigger_after - 1`` of them, oldest first: with them a
     run confirms an echo by itself, which runs 30 min apart could not (frames that far apart
-    are not consecutive). IEM writes a frame every 2 min, but a radar completes a volume scan
+    are not consecutive). MRMS writes a frame every 2 min, but a radar completes a volume scan
     only every 4.5-10 min, so a frame whose ring holds the same data as the next newer one
     counted (``radarcheck.ring_digest``) is no second observation: it is passed over and the
     search goes further back, never further than ``cfg.radar_stale_s`` before the newest frame
@@ -820,8 +820,9 @@ def _earlier_mrms(cfg, run: dict, frame_res: dict, sites: List[dict]) -> Dict[st
     the verdict judges its age). Each frame is
     fetched once for all sites and dropped after their ring scans (an MRMS frame takes ~25 MB
     of memory). Only after a fresh newest frame, not a copy reused after a failed fetch. A
-    frame missing from the archive is passed over (twice at most); a fetch that fails ends
-    the search and is a problem of the run. Why a site's frames are wanting (a failure, or
+    frame comes from NOAA or IEM (``frames.Earlier``): one that is missing is passed over
+    (twice at most); when no source answers any more, the search ends and that is a problem
+    of the run. Why a site's frames are wanting (a failure, or
     no other scan within the span) is kept in ``run["radar_confirm"][slug]`` for its check
     (``_confirmation``). Returns ``{slug: [check, ...]}``."""
     want = max(0, int(cfg.radar_trigger_after) - 1)
@@ -839,6 +840,7 @@ def _earlier_mrms(cfg, run: dict, frame_res: dict, sites: List[dict]) -> Dict[st
     if not need:
         return {}
     oldest = _stale_limit(cfg, newest)
+    archive = frames.Earlier(cfg, frame_res.get("source"))
     ts, misses, err, why, fetched, same = newest, 0, None, None, 0, 0
     while any(len(n["checks"]) < want for n in need.values()):
         ts = ts - timedelta(minutes=2)
@@ -846,28 +848,17 @@ def _earlier_mrms(cfg, run: dict, frame_res: dict, sites: List[dict]) -> Dict[st
             why = _NO_EARLIER % (int(cfg.radar_stale_s) // 60)
             break
         try:
-            url = ts.strftime(cfg.mrms_archive)
-            there = http.head_ok(url, cfg, timeout=wradar.HEAD_TIMEOUT)
-        except Exception as e:  # noqa: BLE001 - head_ok should not raise; if it does, no answer
-            err, why = "%s: %s" % (type(e).__name__, e), "the MRMS archive could not be asked"
+            older = archive.get(ts)
+        except frames.Unavailable as e:
+            err, why = str(e), "the frame before it could not be fetched"
             break
-        if there is None:
-            err = why = "the MRMS archive did not answer"
-            break
-        if not there:
+        if older is None:
             misses += 1
             if misses > 2:
-                err = why = "frames missing from the archive"
+                why = "frames missing from the archive"
+                err = "; ".join([why] + ["%s: %s" % f for f in archive.failed.items()])
                 break
             continue
-        try:
-            older = wradar._open_frame(http.get_bytes(url, cfg, accept="image/png"))
-        except (http.HttpError, wradar.RadarError) as e:
-            err, why = str(e).replace(url, "the archive"), "the frame before it could not be fetched"
-            break
-        except Exception as e:  # noqa: BLE001 - any surprise = no earlier frame, never a crash
-            err, why = "%s: %s" % (type(e).__name__, e), "the frame before it could not be read"
-            break
         fetched += 1
         for slug, n in need.items():
             if len(n["checks"]) >= want:
@@ -1478,12 +1469,14 @@ def _run_locked(cfg, skip_radar: bool) -> Dict[str, Any]:
 
     # 3. the MRMS frame, once, and which part of each ring no radar covers (MRMS's own file
     # of the frame's time: the frame writes "no coverage" like "no echo")
-    frame_res = mwp._load_radar(cfg, cache, run, skip_radar)
+    frame_res = mwp._load_radar(cfg, cache, run, skip_radar, frames.load)
+    mrms_file = frame_res.pop("file", None)     # NOAA's file the frame was made from, if it was
     run["radar"] = {k: v for k, v in frame_res.items() if k != "image"}
     conus = [s for s in cfg.sites if _in_mrms_grid(cfg, s)]
     if cfg.radar_coverage and frame_res.get("ok") and frame_res.get("image") is not None and conus:
         _radar_coverage(cfg, run, "CONUS", frame_res.get("ts"), conus, "radar coverage (MRMS CONUS)",
-                        reused=bool(frame_res.get("stale")))
+                        reused=bool(frame_res.get("stale")), file=mrms_file)
+    mrms_file = None                            # its 50 MB are not needed any more
     # where a ring shows an echo, the frames before the newest (each fetched once, for all sites)
     earlier_mrms = _step(run, "earlier MRMS frames", _earlier_mrms, cfg, run, frame_res, conus) or {}
 

@@ -1093,7 +1093,8 @@ def test_a_ring_radar_does_not_cover_is_no_data(cfg, fake_http, quiet_sky):
     assert c["state"] == "unknown" and "no radar covers" in c["detail"] and "of the 30 km ring" in c["detail"]
     assert pt["verdict"]["status"] == "GOOD" and "Rain or snow on radar" in pt["verdict"]["missing"]
     assert _radar_row(mk)["state"] == "ok" and mk["radar_check"]["coverage"]["covered_pct"] == 100.0
-    calls = [u for u in fake_http.calls if "noaa-mrms-pds" in u]
+    # (the bucket's listing fails here: the frame is IEM's)
+    calls = [u for u in fake_http.calls if "noaa-mrms-pds" in u and "list-type" not in u]
     assert len(calls) == 2 and "CONUS/SeamlessHSR_00.00/" in calls[0] and "HAWAII/" in calls[1]
     # the files of the frames' own times: the MRMS frame's minute, the composite's second
     assert calls[0].endswith(run["radar"]["ts"].strftime("%Y%m%d-%H%M%S") + ".grib2.gz")
@@ -1193,7 +1194,8 @@ def test_radar_coverage_off_reads_nothing(cfg, fake_http, quiet_sky):
     cfg.radar_coverage = False
     add_routes(fake_http, cfg)
     run = mvp.run_once(cfg)
-    assert not [u for u in fake_http.calls if "noaa-mrms-pds" in u]
+    # only the search for the newest frame, which needs no coverage check
+    assert not [u for u in fake_http.calls if "noaa-mrms-pds" in u and "list-type" not in u]
     for s in run["sites"]:
         c = _radar_row(s)
         assert c["state"] == "ok" and c["detail"].endswith("radar coverage not checked (VLBA_RADAR_COVERAGE=0)")
@@ -1394,7 +1396,7 @@ def test_runs_half_an_hour_apart_still_confirm_an_echo(cfg, fake_http, monkeypat
     run = mvp.run_once(cfg)
     radar = _radar_state(run["sites"][0])
     assert radar["state"] == "unknown" and "(frames missing from the archive)" in radar["detail"]
-    assert any("MRMS frame before %s unavailable (frames missing from the archive)" % t.strftime("%H:%MZ") in e
+    assert any("MRMS frame before %s unavailable (frames missing from the archive" % t.strftime("%H:%MZ") in e
                for e in run["errors"]), run["errors"]
     assert sum(c.startswith("HEAD ") and "lcref_" in c for c in fake_http.calls) == 3
     assert not [c for c in fake_http.calls if "lcref_" in c and not c.startswith("HEAD ")]
@@ -1403,13 +1405,13 @@ def test_runs_half_an_hour_apart_still_confirm_an_echo(cfg, fake_http, monkeypat
 def test_the_mrms_frames_before_the_newest(cfg, fake_http, monkeypatch):
     """``_earlier_mrms``: for every site with an echo in its ring, the frames before the newest,
     oldest first, each fetched once for all sites; a frame missing from the archive is passed
-    over; HEAD answered but GET failing, or an archive that does not answer, ends the search
-    and is a problem of the run; nothing is fetched after a reused (stale) newest frame, for
-    dry rings or with a one-frame trigger."""
+    over; when no source answers any more (HEAD answered but GET failing, or no answer at all),
+    the search ends and that is a problem of the run; nothing is fetched after a reused (stale)
+    newest frame, for dry rings or with a one-frame trigger."""
     vla = dict(next(s for s in SITES if s["slug"] == "vla"))
     cells = ECHO + [(vla["lat"] + 0.09, vla["lon"])]
     moved = MOVED + [(vla["lat"] + 0.08, vla["lon"] + 0.02)]
-    newest = _mrms_result(cells)
+    newest = dict(_mrms_result(cells), source="IEM")
     t = newest["ts"]
     fake_http.fail(_archive_name(t - timedelta(minutes=2)))
     fake_http.add(_archive_name(t - timedelta(minutes=4)), frame_png(moved))
@@ -1419,7 +1421,7 @@ def test_the_mrms_frames_before_the_newest(cfg, fake_http, monkeypatch):
     assert set(got) == {"pt", "vla"} and run["errors"] == []
     for slug in ("pt", "vla"):
         assert [c["frame_ts"] for c in got[slug]] == [t - timedelta(minutes=4)] and got[slug][0]["in_ring"]
-    assert len([c for c in fake_http.calls if not c.startswith("HEAD ")]) == 1          # one GET for both sites
+    assert len([c for c in fake_http.calls if "lcref_" in c and not c.startswith("HEAD ")]) == 1    # one GET for both
     cfg.radar_trigger_after = 3
     got = mvp._earlier_mrms(cfg, {"errors": []}, newest, [PT])
     assert [c["frame_ts"] for c in got["pt"]] == [t - timedelta(minutes=6), t - timedelta(minutes=4)]
@@ -1435,12 +1437,12 @@ def test_the_mrms_frames_before_the_newest(cfg, fake_http, monkeypatch):
     monkeypatch.setattr(mvp.http, "get_bytes", lambda *a, **k: (_ for _ in ()).throw(http.HttpError("HTTP 500")))
     run = {"errors": []}
     assert mvp._earlier_mrms(cfg, run, newest, [PT]) == {"pt": []}
-    assert run["errors"] == ["MRMS frame before %s unavailable (HTTP 500): an echo in a ring is not confirmed by "
-                             "this run alone" % t.strftime("%H:%MZ")]
+    assert run["errors"] == ["MRMS frame before %s unavailable (IEM: HTTP 500; bucket: HTTP 500; mirror: HTTP 500): "
+                             "an echo in a ring is not confirmed by this run alone" % t.strftime("%H:%MZ")]
     monkeypatch.setattr(mvp.http, "head_ok", lambda *a, **k: None)
     run = {"errors": []}
     assert mvp._earlier_mrms(cfg, run, newest, [PT]) == {"pt": []}
-    assert "(the MRMS archive did not answer)" in run["errors"][0]
+    assert "(IEM: did not answer; bucket: HTTP 500; mirror: HTTP 500)" in run["errors"][0]
 
 
 def _island_setup(cfg, fake_http, monkeypatch, earlier_png):

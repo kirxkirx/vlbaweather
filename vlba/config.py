@@ -51,8 +51,8 @@ _KNOWN_EVENTS = {k.lower() for k in _alerts.NWS_COLORS} | {k.lower() for k in _a
 # file's setting), which makes an empty VLBA_VETO_EVENTS= work under systemd only.
 VETO_OFF = ("", "none")
 
-# MRMS's CONUS product behind IEM's lcref frames (vlba.mrms reads it for the radar coverage);
-# a CONUS mirror must serve its files.
+# MRMS's CONUS product, the radar frame inside the contiguous US (vlba.mrms reads its files;
+# IEM's lcref pictures show the same data); a CONUS mirror must serve its files.
 MRMS_CONUS_PRODUCT = "SeamlessHSR_00.00"
 # VLBA_RADAR_COVERAGE_MAX_LAG's upper bound (s): coverage changes over hours, and every hour of
 # the lag is one more listing request when the frame's own file is missing.
@@ -272,7 +272,7 @@ class VlbaConfig(Config):
     radar_max_stale: int = 2400
     roads_enabled: bool = False     # no road closures (asked)
     lsr_enabled: bool = False
-    attribution: str = ("© OpenStreetMap contributors · Radar: NOAA MRMS via IEM / NWS · "
+    attribution: str = ("© OpenStreetMap contributors · Radar: NOAA MRMS / NWS · "
                         "Lightning: NOAA GOES GLM · Forecast & alerts: NOAA/NWS")
 
     # ---- the verdict ---------------------------------------------------------------------
@@ -293,6 +293,8 @@ class VlbaConfig(Config):
     # or, while NOAA's feed is late, an older one (VLBA_RADAR_COVERAGE_MAX_LAG below).
     radar_coverage: bool = True                 # VLBA_RADAR_COVERAGE
     radar_min_coverage: float = 90.0            # VLBA_RADAR_MIN_COVERAGE (% of the ring)
+    # MRMS's files in NOAA's bucket: the radar frames of the contiguous US (IEM's pictures,
+    # WEATHER_MRMS_ARCHIVE, while NOAA has no recent file) and the coverage of every ring.
     mrms_url: str = "https://noaa-mrms-pds.s3.amazonaws.com"    # VLBA_MRMS_URL
     # NOAA's feed to the bucket can fall behind: on 2026-11-10 its files came 25-30 min late in
     # every domain, and the radar check read "no data" at every site, while IEM's archive,
@@ -615,11 +617,11 @@ class VlbaConfig(Config):
         can answer "no echo" or "no precipitation"; the generator warns and records a run
         error for each on every run (http:// stays allowed for a local mirror)."""
         radar = bool(self.radar_enabled)
-        coverage = bool(self.radar_coverage) and (radar or bool(self.island_radar))
+        coverage = bool(self.radar_coverage) and bool(self.island_radar)      # the islands' files
         out = []
         for name, url, used in (("WEATHER_MRMS_ARCHIVE", self.mrms_archive, radar),
-                                ("VLBA_MRMS_URL", self.mrms_url, coverage),
-                                ("VLBA_MRMS_CONUS_MIRROR", self.mrms_conus_mirror, coverage and radar),
+                                ("VLBA_MRMS_URL", self.mrms_url, radar or coverage),
+                                ("VLBA_MRMS_CONUS_MIRROR", self.mrms_conus_mirror, radar),
                                 ("VLBA_NWSRADAR_URL", self.nwsradar_url, self.island_radar),
                                 ("VLBA_METAR_URL", self.metar_url, self.obs_precip)):
             if used and isinstance(url, str) and url.strip().lower().startswith("http://"):

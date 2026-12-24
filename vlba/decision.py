@@ -267,8 +267,9 @@ def check_warning(cfg, entry: dict, now: datetime) -> Tuple[dict, List[str], Lis
         onset = _as_dt(a.get("onset")) or _as_dt(a.get("effective"))
         end = _as_dt(a.get("end_dt")) or _as_dt(a.get("ends")) or _as_dt(a.get("expires"))
         office = str(a.get("sender") or "").strip()
-        until = util.fmt_local(end, tz, "%a %H:%M %Z") if end else "no end time given"
-        text = "NWS %s in effect for the site until %s%s" % (
+        until = ("until further notice" if a.get("open_ended") else
+                 "until %s" % util.fmt_local(end, tz, "%a %H:%M %Z") if end else "with no end time given")
+        text = "NWS %s in effect for the site %s%s" % (
             event, until, " (%s)" % office if office else "")
         if onset is not None and onset - lead > now:
             scheduled.append("NWS %s scheduled from %s%s" % (

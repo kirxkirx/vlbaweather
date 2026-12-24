@@ -422,6 +422,8 @@ def _end_dt(a: dict) -> Optional[datetime]:
     dt = a.get("end_dt")
     if isinstance(dt, datetime):
         return dt
+    if a.get("open_ended"):
+        return None                 # "expires" is only when NWS's message expires
     return util.parse_iso(a.get("ends") or a.get("expires"))
 
 
@@ -442,12 +444,17 @@ def _as_dt(v: Any) -> Optional[datetime]:
 
 def _span_txt(a: dict, tz: str, gen: datetime) -> str:
     """'from <onset> until <end>' for an alert that has not started yet (NWS issues Red
-    Flag, Winter Storm, Freeze and Flood products a day ahead), else 'until <end>'."""
+    Flag, Winter Storm, Freeze and Flood products a day ahead), else 'until <end>'; the end
+    of an open-ended alert is 'further notice', NWS's own words."""
     end = _end_dt(a)
     until = ("until %s" % util.fmt_local(end, tz)) if end else None
+    if a.get("open_ended"):
+        until = "until further notice"
     onset = _as_dt(a.get("onset"))
     if onset is not None and onset > gen:
         start = "from %s" % util.fmt_local(onset, tz)
+        if end is not None and end <= onset:
+            until = None            # only NWS's message ends then: nothing ends before it starts
         return ("%s %s" % (start, until)) if until else "%s (no end time given)" % start
     return until or "no end time given"
 

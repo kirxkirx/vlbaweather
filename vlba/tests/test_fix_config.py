@@ -254,6 +254,8 @@ def test_plain_http_sources_of_a_verdict_check_are_listed(monkeypatch, tmp_path)
              VLBA_MRMS_CONUS_MIRROR="http://m.example/%Y/SeamlessHSR_00.00_%Y%m%d-%H%M%S.grib2.gz")
     assert c.insecure_sources() == ["WEATHER_MRMS_ARCHIVE", "VLBA_MRMS_URL", "VLBA_MRMS_CONUS_MIRROR",
                                     "VLBA_NWSRADAR_URL", "VLBA_METAR_URL"]
+    c.radar_coverage = False            # the bucket's and the mirror's files are the radar frame itself too
+    assert c.insecure_sources()[:3] == ["WEATHER_MRMS_ARCHIVE", "VLBA_MRMS_URL", "VLBA_MRMS_CONUS_MIRROR"]
     # a source that is not used is not listed
     c = _cfg(monkeypatch, tmp_path, VLBA_METAR_URL="http://m.example/metar", VLBA_OBS_PRECIP="0",
              VLBA_NWSRADAR_URL="http://m.example/geoserver", VLBA_ISLAND_RADAR="0")

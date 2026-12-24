@@ -118,6 +118,12 @@ VERDICT_CSS = """
   }
 """
 
+# The parent's credits name IEM alone for the radar: here the MRMS frames come from NOAA's own
+# files first (vlba.frames).
+ATTRIBUTION_HTML = wp.ATTRIBUTION_HTML.replace(
+    "NOAA/NSSL MRMS via ",
+    'NOAA/NSSL MRMS via the <a href="https://registry.opendata.aws/noaa-mrms-pds/" rel="noopener">NOAA Open '
+    'Data Dissemination program on AWS</a> or the ').replace("Mesonet</a>", "Mesonet</a> (IEM)")
 GLM_CREDIT_HTML = (
     'Lightning: NOAA GOES-East and GOES-West Geostationary Lightning Mapper (GLM-L2-LCFA) via the '
     '<a href="https://registry.opendata.aws/noaa-goes/" rel="noopener">NOAA Open Data Dissemination '
@@ -665,6 +671,13 @@ def _site_section_html(cfg, run: dict, s: dict, units, gen: datetime, gen_ts: fl
 
 def _extra_pills(cfg, run: dict, sites: List[dict]) -> str:
     pills = []
+    radar = run.get("radar")
+    if _is_dict(radar) and radar.get("ok") and radar.get("source") and radar.get("note"):
+        # a current frame, but no recent file from NOAA's bucket: what stood in, and why
+        host = urlparse(str(radar.get("url") or "")).hostname or ""
+        source = {"bucket": "NOAA's bucket", "mirror": "the mirror " + host}.get(radar["source"], radar["source"])
+        pills.append('<span class="pill"><span class="dot warnc"></span>Radar frame from %s · %s</span>'
+                     % (_e(source), _e(radar["note"])))
     g = run.get("glm")
     if not cfg.glm_enabled:
         dot, txt = " off", "off"
@@ -791,7 +804,7 @@ def _footer_html(cfg, run: dict, sites: List[dict], gen: datetime) -> str:
     extra = _extra_pills(cfg, run, sites)
     if extra:
         base = base.replace("\n</div>\n", "\n%s\n</div>\n" % extra, 1)
-    base = base.replace(wp.DISCLAIMER_HTML, DISCLAIMER_HTML, 1)
+    base = base.replace(wp.DISCLAIMER_HTML, DISCLAIMER_HTML, 1).replace(wp.ATTRIBUTION_HTML, ATTRIBUTION_HTML, 1)
     # the parent's stamp: "refreshes" means the browser reload, which here is not when the
     # data change (the generator runs every 30 min, the page reloads every 5)
     base = base.replace("refreshes every %d s" % int(cfg.refresh_seconds),
@@ -906,6 +919,11 @@ def status_doc(cfg, run: dict) -> dict:
     # "good" counts every GOOD, the "GOOD?" ones too: this many of them have inputs missing
     summary["good_incomplete"] = _counts(entries)["good_incomplete"]
     doc["summary"] = summary
+    radar = run.get("radar") if _is_dict(run.get("radar")) else {}
+    if _is_dict(doc.get("radar")):
+        # which source the frame came from (null: a reused copy, or none), and why it was not
+        # NOAA's bucket: no problem of the run while a source has a current frame
+        doc["radar"].update(source=radar.get("source"), note=radar.get("note"))
     g = run.get("glm") if _is_dict(run.get("glm")) else None
     doc["glm"] = None if g is None else {
         "ok": bool(g.get("ok")), "partial": bool(g.get("partial")), "skipped": g.get("skipped"),

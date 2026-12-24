@@ -1,15 +1,17 @@
-"""Radar coverage of each antenna's ring, from MRMS's own GRIB2 files (NOAA Open Data on AWS).
+"""MRMS's own GRIB2 files (NOAA Open Data on AWS): the newest one, from which ``vlba.frames``
+makes the radar frame of the contiguous US, and the radar coverage of each antenna's ring.
 
-The radar check reads IEM's MRMS frames inside the contiguous US and the NWS composites for
-the islands. Both write "no radar covers this cell" the same as "no echo" (IEM's palette
+The radar check reads the MRMS frame inside the contiguous US and the NWS composites for the
+islands. Both write "no radar covers this cell" the same as "no echo" (the frame's palette
 index 0, the WMS's transparent pixel), so a radar outage near an antenna would read as
 "clear". MRMS's GRIB2 files of the same products keep the two apart: -999 where no radar
-covers the cell, -99 where a radar covers it and sees no echo. This module reads the file of
-the frame's time and counts, per antenna, the cells of its ring that no radar covers:
+covers the cell, -99 where a radar covers it and sees no echo. ``coverage`` reads the file of
+the frame's time (or is given it, when the frame was made from it) and counts, per antenna,
+the cells of its ring that no radar covers:
 
 * CONUS: ``SeamlessHSR_00.00``, Seamless Hybrid Scan Reflectivity, the product behind IEM's
   ``lcref`` frames (the same 7000 x 3500 grid of 0.01 deg; a file every 2 min, at :00 s;
-  about 1.3 MB), keyed by the IEM frame's time;
+  0.5 to 4 MB, more with more weather), keyed by the frame's time;
 * HAWAII, CARIB (GUAM, ALASKA): ``MergedBaseReflectivityQC_00.50``, the product behind the
   NWS composites (20-60 KB), keyed by the composite's frame time, to the second.
 
@@ -18,7 +20,10 @@ Where the file comes from: NOAA's bucket (``cfg.mrms_url``) first, then, for CON
 from NCEP directly, byte for byte the bucket's). NOAA's feed to the bucket is not real time
 by contract: it fell 25-30 min behind in every domain on 2026-11-10 and stalled for an hour
 on 2026-09-11, while IEM had the CONUS files within minutes (on 2026-10-07, 94 min of MRMS's
-files reached neither in time). In turn: the file of the frame's time from each source; the
+files reached neither in time). ``newest`` takes the newest file, the mirror's only where the
+bucket has no recent one.
+
+For the coverage, in turn: the file of the frame's time from each source; the
 nearest file the sources list within ``MAX_SKEW_S`` of that time (coverage changes over
 hours, not minutes), or the newest of the last ``2 * MAX_SKEW_S`` when the frame's time is
 unknown (a listing page that fails, or answers with no complete listing, leaves a gap, except
@@ -104,8 +109,8 @@ GRID_CELLS_MAX = 30000000
 # (VLBA_RADAR_KM 300) on the islands' 0.005 deg grid has about 1.25 million (about 1 s); a
 # hostile spacing would need hours.
 RING_BOX_CELLS_MAX = 2000000
-# A gzip'ed file is inflated to at most this many bytes: the CONUS file is 1.05 MB inflated
-# (measured 2026-11-13), the islands' under 0.1 MB.
+# A gzip'ed file is inflated to at most this many bytes: the CONUS file is 1 to 4 MB inflated
+# (measured 2026-11-13 and 2026-12-24), the islands' under 0.1 MB.
 INFLATED_MAX = 32 * 1024 * 1024
 # ... and inflated this much at a time, so that it holds at most INFLATED_MAX plus a step.
 # One call for the whole file would hold it twice from Python 3.10 on: zlib collects the
@@ -549,14 +554,17 @@ class _Lookup:
         return {"url": url, "source": name, "ref": ref, "older": older, "meta": meta, "im": im,
                 "note": "; ".join(dict.fromkeys(self.why)) or None}
 
-    def listed(self, start: datetime, end: datetime) -> Tuple[List[Tuple[int, datetime, str, str]], bool]:
-        """``([(source order, time, url, source)], complete)`` of the files the sources list
-        from ``start`` to ``end``, each listing page fetched once per lookup; ``complete``:
-        every page of every source answered with a complete listing."""
+    def listed(self, start: datetime, end: datetime, only: Optional[str] = None
+               ) -> Tuple[List[Tuple[int, datetime, str, str]], bool]:
+        """``([(source order, time, url, source)], complete)`` of the files the sources (or the
+        one named ``only``) list from ``start`` to ``end``, each listing page fetched once per
+        lookup; ``complete``: every page asked for answered with a complete listing."""
         out = []
         complete = True
         for order, src in enumerate(self.sources):
             name = src["name"]
+            if only not in (None, name):
+                continue
             for born, page in src["pages"](start, end):
                 if page not in self.pages:
                     body = self.get(name, page)
@@ -577,9 +585,30 @@ class _Lookup:
                            if start <= t <= end)
         return out, complete
 
+    def first_good(self, found, ref: datetime, older: bool = False, max_lag: int = 0) -> Optional[Dict[str, Any]]:
+        """The first file of ``found`` (``listed``) that reads, nearest to ``ref`` first (the
+        bucket's on a tie), each source tried ``TRIES_PER_SOURCE`` times at most."""
+        for _, order, t, url, name in sorted({(abs((t - ref).total_seconds()), o, t, u, n) for o, t, u, n in found}):
+            if url in self.tried or name in self.down or self.tries[name] >= TRIES_PER_SOURCE:
+                continue
+            sent = self.sent
+            got = self.file(name, url, t, ref, older, max_lag)
+            if got:
+                return got
+            if self.sent > sent:
+                self.tries[name] += 1   # a request not sent (a host the run gave up on) costs no try
+        return None
+
     def asking(self) -> bool:
         """Whether some source can still be asked for a file."""
         return any(s["name"] not in self.down and self.tries[s["name"]] < TRIES_PER_SOURCE for s in self.sources)
+
+    def nothing(self, what: str) -> http.HttpError:
+        """The error of a lookup that found nothing: ``what`` is missing, and why; "not looked
+        up: ..." when no request could be sent at all."""
+        if self.sent == 0 and self.down:
+            return http.HttpError("not looked up: %s" % "; ".join(dict.fromkeys(self.down.values())))
+        return http.HttpError("%s%s" % (what, " (%s)" % "; ".join(dict.fromkeys(self.why)) if self.why else ""))
 
 
 def _unborn(born: Optional[datetime], failed: Optional[Exception]) -> bool:
@@ -616,22 +645,8 @@ def _find(cfg, domain: str, product: str, frame_ts: Optional[datetime], allow_ol
         near = (ref - timedelta(seconds=2 * MAX_SKEW_S), ref)
         what = "no %s file of the last %d min" % (product, 2 * MAX_SKEW_S // 60)
 
-    def first_good(found, older: bool) -> Optional[Dict[str, Any]]:
-        """The first file of ``found`` that reads, nearest to ``ref`` first (the bucket's on a
-        tie), each source tried ``TRIES_PER_SOURCE`` times at most."""
-        for _, order, t, url, name in sorted({(abs((t - ref).total_seconds()), o, t, u, n) for o, t, u, n in found}):
-            if url in lk.tried or name in lk.down or lk.tries[name] >= TRIES_PER_SOURCE:
-                continue
-            sent = lk.sent
-            got = lk.file(name, url, t, ref, older, max_lag)
-            if got:
-                return got
-            if lk.sent > sent:
-                lk.tries[name] += 1     # a request not sent (a host the run gave up on) costs no try
-        return None
-
     found, complete = lk.listed(*near)
-    got = first_good(found, False)
+    got = lk.first_good(found, ref)
     if got:
         return got
     if max_lag > MAX_SKEW_S and frame_ts is not None and allow_older:
@@ -642,20 +657,43 @@ def _find(cfg, domain: str, product: str, frame_ts: Optional[datetime], allow_ol
             lk.why.append("no older file stands in while the listing near that time is incomplete")
         elif lk.asking():
             older, _ = lk.listed(ref - timedelta(seconds=max_lag), near[0])
-            got = first_good([c for c in older if c[1] < near[0]], True)
+            got = lk.first_good([c for c in older if c[1] < near[0]], ref, True, max_lag)
             if got:
                 return got
             what += ", nor one up to %s before it" % _fmt_s(max_lag)
-    if lk.sent == 0 and lk.down:
-        raise http.HttpError("not looked up: %s" % "; ".join(dict.fromkeys(lk.down.values())))
-    raise http.HttpError("%s%s" % (what, " (%s)" % "; ".join(dict.fromkeys(lk.why)) if lk.why else ""))
+    raise lk.nothing(what)
+
+
+def newest(cfg, domain: str, span_s: float, late_s: float) -> Dict[str, Any]:
+    """The newest file of ``domain`` that reads, at most ``span_s`` old, as ``_find`` returns
+    one (``ref``: its own time); HttpError when there is none. The mirror is asked only while
+    the bucket has none younger than ``late_s``, and an older one counts only when no source
+    has one so young."""
+    product = PRODUCTS[domain]
+    lk = _Lookup(cfg, domain, product)
+    now = util.utcnow()
+    found: List[Tuple[int, datetime, str, str]] = []
+    got = None
+    for src in lk.sources:
+        found += lk.listed(now - timedelta(seconds=span_s), now, src["name"])[0]
+        got = lk.first_good([f for f in found if (now - f[1]).total_seconds() <= late_s], now)
+        if got:
+            break
+    got = got or lk.first_good(found, now)
+    if not got:
+        raise lk.nothing("no %s file of the last %d min" % (product, span_s // 60))
+    note = got["note"]
+    if got["source"] != "bucket" and "bucket: " not in (note or ""):    # it answered, but is late
+        note = "bucket: no file of the last %d min" % (late_s // 60) + ("; " + note if note else "")
+    return dict(got, ref=got["meta"]["ts"], note=note)
 
 
 def coverage(cfg, domain: str, frame_ts: Optional[datetime], sites: Iterable[dict],
-             radius_km: float, allow_older: bool = True) -> Dict[str, Any]:
+             radius_km: float, allow_older: bool = True, got: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """The radar coverage of the ring of ``radius_km`` around each site (``slug``, ``lat``,
     ``lon``) in MRMS's file of ``domain`` of ``frame_ts``, or the one standing in for it;
-    ``allow_older`` False for a reused copy of the frame. See the module docstring."""
+    ``allow_older`` False for a reused copy of the frame. ``got``: that file, already read
+    (``newest``), instead of a lookup. See the module docstring."""
     res: Dict[str, Any] = {"ok": False, "error": None, "domain": domain, "ts": None, "url": None,
                            "source": None, "older": False, "behind_s": None, "note": None, "sites": {}}
     product = PRODUCTS.get(domain)
@@ -665,7 +703,7 @@ def coverage(cfg, domain: str, frame_ts: Optional[datetime], sites: Iterable[dic
     dbz = getattr(cfg, "radar_dbz", None)             # the radar check's own limit
     dbz = float(dbz) if isinstance(dbz, (int, float)) and not isinstance(dbz, bool) and math.isfinite(dbz) else None
     try:
-        got = _find(cfg, domain, product, frame_ts, allow_older)
+        got = got or _find(cfg, domain, product, frame_ts, allow_older)
         meta, im = got["meta"], got["im"]
         res.update(url=got["url"], source=got["source"], ts=meta["ts"], older=bool(got["older"]),
                    behind_s=int(round((got["ref"] - meta["ts"]).total_seconds())), note=got["note"])

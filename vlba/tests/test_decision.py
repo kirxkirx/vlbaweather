@@ -103,6 +103,9 @@ def test_veto_warning_at_the_site_is_bad(cfg):
     assert any("High Wind Warning" in r and "until" in r and "Albuquerque" in r for r in v["reasons"])
     assert not any("Flood Watch" in r for r in v["reasons"])
     assert v["checks"][0]["state"] == "bad"
+    # neither an end nor NWS's "until further notice"
+    v = d.evaluate(cfg, _entry(alerts_at=[_alert("High Wind Warning")]), {}, NOW)
+    assert "NWS High Wind Warning in effect for the site with no end time given (NWS Albuquerque NM)" in v["reasons"]
 
 
 def test_warning_ahead_of_its_onset_is_scheduled_not_bad(cfg):

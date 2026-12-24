@@ -1,10 +1,10 @@
 """The wrong-clock guard: this host's clock against the clocks of the data sources.
 
-Every time-keyed source is asked for and judged by this host's clock: the IEM frame name
-and the MRMS file of "now minus 4 min", the GOES window ending "now", an alert's onset and
-expiry, the age of a station report or a forecast hour. A clock two hours slow (the first
-run after a boot before NTP has stepped it, an RTC kept in local time, a resumed VM) reads
-two-hour-old radar and lightning as current and turns a warning in effect into "scheduled".
+Every time-keyed source is asked for and judged by this host's clock: the radar frames of the
+last minutes, the GOES window ending "now", an alert's onset and expiry, the age of a station
+report or a forecast hour. A clock two hours slow (the first run after a boot before NTP has
+stepped it, an RTC kept in local time, a resumed VM) reads two-hour-old radar and lightning as
+current and turns a warning in effect into "scheduled".
 
 Every HTTP reply carries its server's time (the ``Date`` header, plus ``Age`` when a cache
 answered); ``weather.http`` notes it per host for the replies of a run

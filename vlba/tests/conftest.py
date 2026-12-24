@@ -99,12 +99,22 @@ def _sm(v: int, n: int) -> bytes:
     return ((1 << (8 * n - 1)) | -v).to_bytes(n, "big") if v < 0 else v.to_bytes(n, "big")
 
 
-def grib2_message(rows, la1, lo1, di, dj, ts, scan=0x00, R=-9990.0, E=0, D=1, template3=0, template5=41,
-                  bitmap=255, gz=True, angle=(1, 1000000), discipline=209, parameter=CONUS_PARAMETER):
+def grib2_message(rows, la1, lo1, di, dj, ts, R=-9990.0, E=0, D=1, **kw):
+    """A GRIB2 message as MRMS writes it (``grib2_image``) of ``rows``, the values (dBZ, -99 no
+    echo, -999 no coverage) in the scanning order."""
+    import struct
+    from PIL import Image
+
+    packed = [int(round((v * 10 ** D - R) / 2 ** E)) for row in rows for v in row]
+    im = Image.frombytes("I;16", (len(rows[0]), len(rows)), struct.pack("<%dH" % len(packed), *packed))
+    return grib2_image(im, la1, lo1, di, dj, ts, R=R, E=E, D=D, **kw)
+
+
+def grib2_image(im, la1, lo1, di, dj, ts, scan=0x00, R=-9990.0, E=0, D=1, template3=0, template5=41,
+                bitmap=255, gz=True, angle=(1, 1000000), discipline=209, parameter=CONUS_PARAMETER):
     """A GRIB2 message as MRMS writes it: grid template 3.0 (``la1``/``lo1`` the first
-    cell's centre, degrees; ``lo1`` as given, MRMS uses 0..360), data template 5.41 (a
-    16-bit grey PNG of ``X``, value = (R + X * 2**E) / 10**D), no bitmap. ``rows`` are the
-    values (dBZ, -99 no echo, -999 no coverage) in the scanning order. ``angle`` is the basic
+    cell's centre, degrees; ``lo1`` as given, MRMS uses 0..360), data template 5.41 (``im``, a
+    16-bit grey PNG of ``X``, value = (R + X * 2**E) / 10**D), no bitmap. ``angle`` is the basic
     angle and its subdivisions (MRMS: 1 and 10**6, so coordinates count micro-degrees; (0, 0)
     means the same by default). ``discipline`` and ``parameter`` (category, number): MRMS's
     identity of the product, the CONUS one by default (``ISLAND_PARAMETER`` for the islands').
@@ -112,13 +122,10 @@ def grib2_message(rows, la1, lo1, di, dj, ts, scan=0x00, R=-9990.0, E=0, D=1, te
     import gzip
     import io
     import struct
-    from PIL import Image
 
-    nj, ni = len(rows), len(rows[0])
-    im = Image.new("I;16", (ni, nj))
-    im.putdata([int(round((v * 10 ** D - R) / 2 ** E)) for row in rows for v in row])
+    ni, nj = im.size
     buf = io.BytesIO()
-    im.save(buf, format="PNG")
+    im.save(buf, format="PNG", compress_level=1)
     png = buf.getvalue()
     sec1 = bytearray(21)
     sec1[0:4] = (21).to_bytes(4, "big")
@@ -167,3 +174,21 @@ def grib2_around(lat, lon, ts, value=-99.0, holes=(), span_deg=0.8, cell_deg=0.0
             row.append(-999.0 if any(a <= clat <= b and c <= clon <= d for a, b, c, d in holes) else value)
         rows.append(row)
     return grib2_message(rows, la1, lo1 % 360.0, cell_deg, cell_deg, ts, **kw)
+
+
+def conus_file(ts, cells=(), dbz=30.0):
+    """MRMS's whole CONUS file (7000 x 3500 cells) of ``ts``: covered, and no echo but
+    ``dbz`` in the 7 x 7 cells around each (lat, lon) of ``cells``."""
+    import struct
+    from PIL import Image
+    from weather import geo
+
+    data = bytearray(struct.pack("<H", 9000) * (geo.MRMS_W * geo.MRMS_H))        # -99
+    echo = struct.pack("<H", 9990 + int(round(dbz * 10))) * 7
+    for lat, lon in cells:
+        c, r = geo.mrms_cell(lat, lon)
+        for row in range(r - 3, r + 4):
+            at = 2 * (row * geo.MRMS_W + c - 3)
+            data[at:at + len(echo)] = echo
+    im = Image.frombytes("I;16", (geo.MRMS_W, geo.MRMS_H), bytes(data))
+    return grib2_image(im, geo.MRMS_TOP - 0.005, geo.MRMS_LEFT + 360.005, 0.01, 0.01, ts)

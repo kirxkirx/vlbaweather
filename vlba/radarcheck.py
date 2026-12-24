@@ -4,7 +4,7 @@
 Two rasters are scanned, both carrying reflectivity as MRMS palette indices (``weather.geo``:
 ``dbz = -32 + i / 2``, 255 = no data):
 
-* ``mrms_ring``: the IEM MRMS composite itself (7000 x 3500 cells of 0.01 deg, plate
+* ``mrms_ring``: the MRMS frame itself (``vlba.frames``; 7000 x 3500 cells of 0.01 deg, plate
   carree), for the sites inside the grid: the cells of the bounding box of the ring are
   visited and each one's great-circle distance decides. This is ttustatus's ``check_rain``,
   with the parent's grid constants.

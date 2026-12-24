@@ -153,6 +153,57 @@ def test_the_liveness_filter(cfg, cache, fake_http):
     assert sorted(_events(feed["alerts"])) == ["Blizzard Warning", "High Wind Warning", "Ice Storm Warning"]
 
 
+def _vtec(action="NEW", end="990924T0600Z"):
+    """The feed's ``parameters`` with a VTEC code; an end of zeros is "until further notice"."""
+    return {"VTEC": ["/O.%s.TJSJ.HU.W.1014.261008T1500Z-%s/" % (action, end)]}
+
+
+def test_when_an_alert_ends():
+    """Until 2026-12-24 the ``expires`` of NWS's message, which is renewed twice a day, stood in
+    for the end of a warning that has none ("from Fri 19:00 until Thu 15:00"), and an alert NWS
+    had cancelled or replaced, in a message that keeps the old ``ends``, stayed until then."""
+    past = "2020-01-01T00:00:00+00:00"
+
+    def end(**props):
+        r = alerts.normalize(_feature("e", "Hurricane Warning", **props))
+        return r["end_dt"], r["open_ended"]
+    future = util.parse_iso(FUTURE)
+    assert end(ends=None, parameters=_vtec("CON", "000000T0000Z")) == (None, True)
+    assert end(ends=FUTURE, expires=past, parameters=_vtec("CON", "000000T0000Z")) == (future, False)
+    # no code for "no end": the message's expiry
+    for params in (_vtec(), {"VTEC": ["garbage"]}, {"VTEC": [None]}, {}, None):
+        assert end(ends=None, parameters=params) == (future, False), params
+    for action, over in (("CAN", True), ("UPG", True), ("NEW", False), ("CON", False), ("EXT", False),
+                         ("EXB", False), ("EXP", False)):
+        got = end(sent=past, parameters=_vtec(action))
+        assert got == (util.parse_iso(past) if over else future, False), action
+    # one of two events goes on: the alert does; no time to go by: its own end counts
+    both = {"VTEC": _vtec("CAN")["VTEC"] + _vtec("NEW")["VTEC"]}
+    assert end(sent=past, parameters=both) == (future, False)
+    assert end(sent=None, parameters=_vtec("CAN")) == (future, False)
+
+
+def test_only_what_is_in_effect_is_listed_and_counts(cfg, cache, fake_http):
+    past = "2020-01-01T00:00:00+00:00"
+    zone = [ZONE_URL + "NMZ226"]
+    fake_http.add("/alerts/active", {"features": [
+        # replaced by the other, which NWS lists with it
+        _feature("old", "Winter Storm Warning", zones=zone, sent=past, parameters=_vtec("UPG")),
+        _feature("new", "Blizzard Warning", zones=zone, sent=past, parameters=_vtec("NEW")),
+        # cancelled by a message of type Alert
+        _feature("can", "High Wind Warning", zones=zone, sent=past, parameters=_vtec("CAN")),
+        # until further notice: in effect while NWS lists it
+        _feature("open", "Hurricane Warning", zones=zone, ends=None, expires=past, sent=past,
+                 onset=past, parameters=_vtec("CON", "000000T0000Z"), senderName="NWS San Juan PR")]})
+    feed = alerts.fetch_active(cfg, cache)
+    assert sorted(_events(feed["alerts"])) == ["Blizzard Warning", "Hurricane Warning"]
+    split = alerts.site_alerts(feed["alerts"], PT, PT_META, None)
+    check, reasons, _ = d.check_warning(cfg, {"alerts_feed": feed, "alerts_at": split["at"], "meta": PT_META,
+                                              "tz": "America/Denver"}, util.utcnow())
+    assert check["state"] == d.BAD_STATE and len(reasons) == 2
+    assert "NWS Hurricane Warning in effect for the site until further notice (NWS San Juan PR)" in reasons
+
+
 def test_a_warning_that_cannot_be_confirmed_gone_does_not_hang_on_beyond_a_day(cfg, cache, fake_http):
     """While NWS does not answer, the last good feed stands in, and its warnings can be
     confirmed neither in effect nor gone. That copy is used at most WEATHER_ALERTS_MAX_STALE,

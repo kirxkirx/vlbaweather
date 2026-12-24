@@ -50,9 +50,10 @@ log = logging.getLogger("weather.http")
 
 GEOJSON = "application/geo+json"
 MIN_ATTEMPT_TIMEOUT = 3.0           # s: floor for a budget-shortened per-attempt timeout
-# The largest body any source sends is about 1 MB (an MRMS CONUS file; an IEM frame is
-# 0.7 MB, a GLM granule 0.4 MB, a gridpoint 0.3 MB): 32 MiB leaves a wide margin for growth
-# and still stops an endless or bloated reply long before it costs the host its memory.
+# The largest body any source sends is about 4 MB (an MRMS CONUS file on a stormy day; an IEM
+# frame is 0.7 to 2.6 MB, a GLM granule 0.4 MB, a gridpoint 0.3 MB): 32 MiB leaves a wide
+# margin for growth and still stops an endless or bloated reply long before it costs the
+# host its memory.
 MAX_BYTES = 32 * 1024 * 1024
 # A whole reply (headers and body) must arrive within this many attempt timeouts. The
 # timeout given to the socket bounds each read only, so a server that sends a few bytes
