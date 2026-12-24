@@ -128,13 +128,14 @@ def _png(mode="RGB", size=(256, 256), color=TILE_RGB):
     return buf.getvalue()
 
 
-def frame_png(cells=()):
-    """A 7000x3500 MRMS frame with 30 dBZ cells at the given (lat, lon)s."""
+def frame_png(cells=(), index=124):
+    """A 7000x3500 MRMS frame with 30 dBZ cells (or another palette index) at the given
+    (lat, lon)s."""
     img = Image.new("P", (geo.MRMS_W, geo.MRMS_H), geo.MRMS_NODATA)
     img.putpalette([v for i in range(256) for v in (i, i, i)])
     for lat, lon in cells:
         c, r = geo.mrms_cell(lat, lon)
-        img.paste(124, (c - 3, r - 3, c + 4, r + 4))
+        img.paste(index, (c - 3, r - 3, c + 4, r + 4))
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
@@ -145,8 +146,8 @@ def frame_ts():
     return (util.utcnow() - timedelta(minutes=4)).replace(second=0, microsecond=0)
 
 
-def _mrms_result(cells=()):
-    data = frame_png(cells)
+def _mrms_result(cells=(), index=124):
+    data = frame_png(cells, index)
     img = Image.open(io.BytesIO(data))
     img.load()
     return {"ok": True, "stale": False, "error": None, "age_s": 0.0, "ts": frame_ts(), "url": "https://iem/x.png",
@@ -324,7 +325,7 @@ def test_full_run_two_antennas(cfg, fake_http, glm_flash_pt, monkeypatch):
     run3 = mvp.run_once(cfg)
     pt3 = run3["sites"][0]
     assert {c["key"]: c["state"] for c in pt3["verdict"]["checks"]}["radar"] == "bad"
-    assert any("rain on radar" in r for r in pt3["verdict"]["reasons"])
+    assert any("rain or snow on radar" in r for r in pt3["verdict"]["reasons"])
     # no network call aimed at a road source or an MRMS frame from here
     assert not any("nmroads" in c or "lsr.geojson" in c for c in fake_http.calls)
 
@@ -903,7 +904,7 @@ def test_unrecognised_composite_colours_near_the_antenna_are_no_data(cfg, fake_h
     mk = run["sites"][1]
     radar = [c for c in mk["verdict"]["checks"] if c["key"] == "radar"][0]
     assert radar["state"] == "unknown" and "unrecognised colour" in radar["detail"]
-    assert mk["verdict"]["incomplete"] and "Rain on radar" in mk["verdict"]["missing"]
+    assert mk["verdict"]["incomplete"] and "Rain or snow on radar" in mk["verdict"]["missing"]
     assert any("mk radar check" in e and "unrecognised" in e for e in run["errors"])
 
 
@@ -1090,7 +1091,7 @@ def test_a_ring_radar_does_not_cover_is_no_data(cfg, fake_http, quiet_sky):
     assert pt["radar_check"]["coverage"]["ok"] and 48 < pt["radar_check"]["coverage"]["covered_pct"] < 52
     c = _radar_row(pt)
     assert c["state"] == "unknown" and "no radar covers" in c["detail"] and "of the 30 km ring" in c["detail"]
-    assert pt["verdict"]["status"] == "GOOD" and "Rain on radar" in pt["verdict"]["missing"]
+    assert pt["verdict"]["status"] == "GOOD" and "Rain or snow on radar" in pt["verdict"]["missing"]
     assert _radar_row(mk)["state"] == "ok" and mk["radar_check"]["coverage"]["covered_pct"] == 100.0
     calls = [u for u in fake_http.calls if "noaa-mrms-pds" in u]
     assert len(calls) == 2 and "CONUS/SeamlessHSR_00.00/" in calls[0] and "HAWAII/" in calls[1]
@@ -1282,10 +1283,10 @@ def _quiet_glm(monkeypatch):
     monkeypatch.setattr(glm, "deps_available", lambda: True)
 
 
-def _fixed_frame(monkeypatch, cells):
+def _fixed_frame(monkeypatch, cells, index=124):
     """The newest MRMS frame with the given echo cells, its time fixed for the whole test
     (the routes of the frames before it are named after it); returns that time."""
-    newest = _mrms_result(cells)
+    newest = _mrms_result(cells, index)
     monkeypatch.setattr(mvp.mwp.radar, "load_frame", lambda cfg, cache: newest)
     return newest["ts"]
 
@@ -1311,7 +1312,7 @@ def test_one_run_confirms_an_echo_with_the_frame_before(cfg, fake_http, monkeypa
     pt, mk = run["sites"]
     radar = _radar_state(pt)
     assert radar["state"] == "bad" and "on 2 consecutive frames" in radar["detail"]
-    assert pt["verdict"]["status"] == "BAD" and any("rain on radar" in r for r in pt["verdict"]["reasons"])
+    assert pt["verdict"]["status"] == "BAD" and any("rain or snow on radar" in r for r in pt["verdict"]["reasons"])
     assert [c["frame_ts"] for c in pt["radar_check"]["earlier"]] == [t - timedelta(minutes=2)]
     assert [c for c in fake_http.calls if "lcref_" in c] == ["HEAD " + before, before]
     assert "earlier" not in mk["radar_check"] and not any("TIME=" in c for c in fake_http.calls)
@@ -1319,6 +1320,24 @@ def test_one_run_confirms_an_echo_with_the_frame_before(cfg, fake_http, monkeypa
     with open(cfg.state_file, encoding="utf-8") as f:
         st = json.load(f)["sites"]["pt"]
     assert st["radar_streak"] == 2 and st["radar_last_digest"] == pt["radar_check"]["digest"]
+
+
+@pytest.mark.parametrize("index, state", [(73, "ok"), (74, "bad")])
+def test_the_weakest_echo_drawn_makes_the_site_bad(cfg, fake_http, monkeypatch, index, state):
+    """Snow is often an echo of less than 20 dBZ, the limit until 2026-12-24: drawn inside the
+    ring, it left the site GOOD. Now 5 dBZ (index 74), the weakest echo the maps draw, is
+    enough; 4.5 dBZ is neither drawn nor counted."""
+    _quiet_glm(monkeypatch)
+    t = _fixed_frame(monkeypatch, ECHO, index)
+    fake_http.add(_archive_name(t - timedelta(minutes=2)), frame_png(MOVED, index))
+    add_routes(fake_http, cfg)
+    pt = mvp.run_once(cfg)["sites"][0]
+    radar = _radar_state(pt)
+    assert (radar["state"], radar["limit"]) == (state, "5 dBZ within 30 km"), radar["detail"]
+    near = decision._num_txt(pt["radar_check"]["nearest_km"])
+    assert pt["verdict"]["reasons"] == ([] if state == "ok" else [
+        "possible rain or snow on radar within 30 km (nearest echo %s km, up to 5 dBZ)" % near])
+    assert "rain or snow on radar (an echo of 5 dBZ or more within 30 km in two consecutive frames" in read_page(cfg)
 
 
 def test_an_earlier_frame_with_the_same_ring_data_is_passed_over(cfg, fake_http, monkeypatch):
@@ -1432,8 +1451,8 @@ def _island_setup(cfg, fake_http, monkeypatch, earlier_png):
     monkeypatch.setattr(mvp.mwp.radar, "load_frame", lambda cfg, cache: _mrms_result([]))
     east = geo.dest_point(MK["lat"], MK["lon"], 10.0, 90.0)
     north = geo.dest_point(MK["lat"], MK["lon"], 14.0, 10.0)
-    echo = [(east[0], east[1], (11, 136, 15))]                      # 30 dBZ on the composite's scale
-    moved = [(north[0], north[1], (11, 136, 15))]
+    echo = [(east[0], east[1], (99, 118, 168))]                     # 5 dBZ on the composite's scale: the limit
+    moved = [(north[0], north[1], (99, 118, 168))]
     ts = island_ts()
     frame = geo.MapFrame(MK["lat"], MK["lon"], cfg.map_km, cfg.map_px, cfg.tile_zoom)
     fake_http.add("GetCapabilities", caps_doc([ts - timedelta(minutes=4), ts - timedelta(minutes=2), ts]))

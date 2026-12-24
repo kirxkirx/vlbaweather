@@ -281,7 +281,10 @@ class VlbaConfig(Config):
     # interval on top, so the page is BAD at least 15 min before every onset (45 min).
     veto_onset_lead_s: int = 2700               # VLBA_VETO_ONSET_LEAD
     radar_km: float = 30.0                      # VLBA_RADAR_KM
-    radar_dbz: float = 20.0                     # VLBA_RADAR_DBZ
+    # the weakest echo the maps draw (radar_dbz_min, weather.radar.DBZ_FLOOR): every echo drawn
+    # inside the ring counts, snow included, which is often weaker than the 20 dBZ used until
+    # 2026-12-24 (ttustatus made the same change that day)
+    radar_dbz: float = 5.0                      # VLBA_RADAR_DBZ
     radar_trigger_after: int = 2                # VLBA_RADAR_TRIGGER_AFTER
     radar_hold_s: int = 900                     # VLBA_RADAR_HOLD
     radar_stale_s: int = 1200                   # VLBA_RADAR_STALE

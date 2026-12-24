@@ -11,7 +11,8 @@ The checks (README.md, "The verdict"; every threshold is a ``VlbaConfig`` field)
   classification: a polygon product contains the site, a zone product lists one of its
   zones), from ``cfg.veto_onset_lead_s`` before its onset to its end. Earlier than that it
   is "scheduled" (shown, not bad), as in ttustatus.
-* ``radar``: an echo of at least ``cfg.radar_dbz`` within ``cfg.radar_km`` in
+* ``radar``: an echo of at least ``cfg.radar_dbz`` (by default every echo the map draws, so
+  that snow counts like rain) within ``cfg.radar_km`` in
   ``cfg.radar_trigger_after`` consecutive radar frames (one frame is an observation, two
   are weather: MRMS composites carry one-frame artefacts), held ``cfg.radar_hold_s`` after
   the last confirmed hit. Where the newest frame shows an echo in the ring, the run also
@@ -70,7 +71,7 @@ BAD_STATE, WATCH, OK, UNKNOWN, OFF, SCHEDULED, NOT_PROVIDED = (
 
 CHECK_LABELS = (
     ("warning", "NWS warning over the site"),
-    ("radar", "Rain on radar"),
+    ("radar", "Rain or snow on radar"),
     ("glm", "Lightning (GOES GLM)"),
     ("forecast_precip", "Precipitation probability (forecast)"),
     ("forecast_thunder", "Thunder probability (forecast)"),
@@ -452,7 +453,7 @@ def check_radar(cfg, entry: dict, st: dict, now: datetime) -> Tuple[dict, List[s
     if confirmed_now or confirmed or (usable and rc.get("in_ring") and held):
         detail = "%s: echo within %g km on %d consecutive frames (%s)%s" % (
             src, cfg.radar_km, streak, where or "no distance", "; " + frame_txt if frame_txt else "")
-        reasons.append("rain on radar within %g km%s" % (
+        reasons.append("possible rain or snow on radar within %g km%s" % (
             cfg.radar_km, " (%s)" % where if where else ""))
         return _check("radar", BAD_STATE, value="echo in the ring", limit=limit, detail=detail, stale=stale), reasons
     if held:
@@ -462,7 +463,8 @@ def check_radar(cfg, entry: dict, st: dict, now: datetime) -> Tuple[dict, List[s
         if not usable:
             detail = "%s: no usable frame now; held %s after the last confirmed echo (%s left)" % (
                 src, _fmt_min(hold_s), _fmt_min(left))
-        reasons.append("recent rain on radar within %g km (hold, %s left)" % (cfg.radar_km, _fmt_min(left)))
+        reasons.append("possible rain or snow on radar within %g km in the last %s (hold, %s left)" % (
+            cfg.radar_km, _fmt_min(hold_s), _fmt_min(left)))
         return _check("radar", BAD_STATE, value="recent echo", limit=limit, detail=detail, stale=stale), reasons
     if not usable:
         why = rc.get("error") or (

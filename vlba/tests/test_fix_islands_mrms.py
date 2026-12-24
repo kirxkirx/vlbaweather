@@ -306,7 +306,7 @@ def test_echo_cells_count_the_files_own_echoes_at_or_above_the_limit():
 
 def test_coverage_reports_the_echo_cells_per_site(cfg, fake_http):
     cfg.mrms_conus_mirror = ""
-    fake_http.add("SeamlessHSR", grib2_around(LAT, LON, TS, value=50.0))
+    fake_http.add("SeamlessHSR", grib2_around(LAT, LON, TS, value=5.0))
     res = mrms.coverage(cfg, "CONUS", TS, [PT], 30.0)
     s = res["sites"]["pt"]
     assert res["ok"] and s["covered_pct"] == 100.0 and s["echo_cells"] == s["cells"] > 2000

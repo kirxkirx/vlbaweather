@@ -261,7 +261,7 @@ def ring_stats(meta: Dict[str, Any], im, lat: float, lon: float, radius_km: floa
                 uncovered += 1          # beyond the grid: no radar of this domain
                 continue
             # GRIB2's own formula, Y = (R + X * 2**E) / 10**D: a value of exactly the limit
-            # (MRMS: R -9990, D 1, so X 10190 is 20.0 dBZ) compares as exactly the limit
+            # (MRMS: R -9990, D 1, so X 10040 is 5.0 dBZ) compares as exactly the limit
             v = (d["R"] + vals[(j - cj0) * width + (i - ci0)] * two_e) / ten_d
             if not low <= v <= high:
                 uncovered += 1          # -999 (no radar covers it), or no plausible value

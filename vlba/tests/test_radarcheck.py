@@ -1,10 +1,12 @@
 """The ring scans on synthetic rasters."""
 from __future__ import annotations
 
+import pytest
 from PIL import Image
 
-from weather import geo
-from vlba import radarcheck as rc
+from weather import geo, radar
+from vlba import nwsradar, radarcheck as rc
+from vlba.config import VlbaConfig
 
 PT = (34.3010, -108.1192)
 
@@ -55,6 +57,28 @@ def test_index_ring_on_a_frame():
     assert rc.index_ring(idx, frame, lat, lon, 30, 40) == rc.CLEAR       # threshold above it
     assert rc.index_ring(idx, frame, lat, lon, 8, 20) == rc.CLEAR        # ring too small
     assert rc.index_ring(Image.new("L", (3, 3), 0), frame, lat, lon, 30, 20) == rc.CLEAR
+
+
+@pytest.mark.parametrize("index", [0, 73, 74, 254, geo.MRMS_NODATA])
+def test_the_rings_count_exactly_the_echo_the_maps_draw(index):
+    """The default limit is the weakest echo drawn, 5 dBZ (asked 2026-12-24: snow counts too, and
+    its echo is often below the 20 dBZ of light rain): what is coloured inside the ring is counted,
+    on the MRMS maps and on the islands' composites alike."""
+    cfg = VlbaConfig()
+    (lat, lon), (mk_lat, mk_lon) = PT, (19.8014, -155.4555)
+    img = _mrms([(lat + 0.09, lon)], index=index)
+    site_map = radar.SiteMap(cfg, None, {"lat": lat, "lon": lon}, "dark", "")
+    drawn = site_map._radar_layer(img).getbbox() is not None
+    assert cfg.radar_dbz == 5.0 and drawn == (74 <= index <= 254)
+    hit = rc.mrms_ring(img, lat, lon, cfg.radar_km, cfg.radar_dbz)
+    assert (hit["in_ring"], hit["count"]) == (drawn, int(drawn))
+    frame = geo.MapFrame(mk_lat, mk_lon, 160.9, 240, 8)
+    idx = Image.new("L", frame.size, geo.MRMS_NODATA)
+    x, y = frame.lonlat_to_px(mk_lon, mk_lat + 0.09)
+    idx.putpixel((int(x), int(y)), index)
+    hit = rc.index_ring(idx, frame, mk_lat, mk_lon, cfg.radar_km, cfg.radar_dbz)
+    assert (hit["in_ring"], hit["count"]) == (drawn, int(drawn))
+    assert (nwsradar.layer_from_index(idx, cfg).getpixel((int(x), int(y)))[3] > 0) is drawn
 
 
 def test_dbz_index_round_trip():

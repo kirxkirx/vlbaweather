@@ -28,7 +28,7 @@ def test_a_colour_check_that_fails_is_no_data(cfg, fake_http, monkeypatch):
     run = mvp.run_once(cfg)
     mk = run["sites"][1]
     assert _radar_state(mk)["state"] == "unknown", _radar_state(mk)
-    assert mk["verdict"]["incomplete"] and "Rain on radar" in mk["verdict"]["missing"]
+    assert mk["verdict"]["incomplete"] and "Rain or snow on radar" in mk["verdict"]["missing"]
     assert any("mk radar check" in e and "could not be placed" in e for e in run["errors"]), run["errors"]
 
 

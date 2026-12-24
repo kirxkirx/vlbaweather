@@ -126,6 +126,12 @@ def test_vlba_antennas_named_through_sites_keep_code_and_height(monkeypatch, tmp
     assert "elev_m" not in c.sites[0]
 
 
+def test_the_radar_limit_is_the_weakest_echo_drawn_unless_set(monkeypatch, tmp_path):
+    c = _cfg(monkeypatch, tmp_path)
+    assert c.radar_dbz == c.radar_dbz_min == 5.0
+    assert _cfg(monkeypatch, tmp_path, VLBA_RADAR_DBZ="20").radar_dbz == 20.0
+
+
 def test_state_file_path_is_expanded(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     c = _cfg(monkeypatch, tmp_path, VLBA_STATE_FILE="~/state/vlba.json")

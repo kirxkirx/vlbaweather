@@ -100,9 +100,9 @@ def _site_entry(site, verdict, sun_alt=30.0, island=None, glm=None, maps_ok=True
 def run(cfg):
     pt = next(dict(s) for s in SITES if s["slug"] == "pt")
     mk = next(dict(s) for s in SITES if s["slug"] == "mk")
-    bad = _verdict(decision.BAD, reasons=["rain on radar within 30 km (nearest echo 12.3 km)", "humidity 97 % at KONM"],
+    bad = _verdict(decision.BAD, reasons=["possible rain or snow on radar within 30 km (nearest echo 12.3 km)", "humidity 97 % at KONM"],
                    checks=[_check("warning", "ok", "none", "x", "none in effect"),
-                           _check("radar", "bad", "echo in the ring", "20 dBZ within 30 km", "MRMS: echo <b>bold</b>"),
+                           _check("radar", "bad", "echo in the ring", "5 dBZ within 30 km", "MRMS: echo <b>bold</b>"),
                            _check("glm", "ok", "none", "a flash within 50 km")]
                    + [_check(k, "ok") for k in decision.CHECK_KEYS[3:]])
     good_inc = _verdict(decision.GOOD, missing=["Lightning (GOES GLM)"], scheduled=["NWS High Wind Warning scheduled from Fri 10:00 HST"])
@@ -157,7 +157,7 @@ def test_page_renders_the_layout(cfg, run):
     # the summary table: both antennas, badges, reasons, sun chips, local times
     assert '<span class="vbadge bad sm">BAD</span>' in html
     assert '<span class="vbadge caution sm" title="inputs missing: Lightning (GOES GLM)">GOOD?</span>' in html
-    assert "rain on radar within 30 km" in html and "+" not in html.split("<table class=\"sum\">")[1].split("</table>")[0].split("humidity 97")[0][-5:]
+    assert "possible rain or snow on radar within 30 km" in html and "+" not in html.split("<table class=\"sum\">")[1].split("</table>")[0].split("humidity 97")[0][-5:]
     assert "Sun up 35" in html and "Sun down -12" in html
     assert "2 sites: <b>0</b> GOOD, <b>1</b> GOOD? (inputs missing), <b>1</b> BAD." in html
     assert html.count("UTC") >= 2 and "local times in each row" in html

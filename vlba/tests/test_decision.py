@@ -154,15 +154,19 @@ def test_radar_needs_two_consecutive_runs_then_holds(cfg):
     t2 = NOW + timedelta(minutes=5)
     v2 = d.evaluate(cfg, _entry(radar_check=_radar(True, frame_ts=t2 - timedelta(minutes=3))), st, t2)
     assert v2["status"] == d.BAD and st["radar_streak"] == 2 and st["radar_last_hit_ts"] == t2.timestamp()
-    assert any("rain on radar within 30 km" in r and "12.3 km" in r for r in v2["reasons"])
+    assert v2["reasons"] == ["possible rain or snow on radar within 30 km (nearest echo 12.3 km, up to 38 dBZ)"]
     # a clear frame 5 min later: still bad (15-min hold), streak reset
     t3 = t2 + timedelta(minutes=5)
     v3 = d.evaluate(cfg, _entry(radar_check=_radar(False, frame_ts=t3 - timedelta(minutes=3))), st, t3)
-    assert v3["status"] == d.BAD and st["radar_streak"] == 0 and "hold" in v3["reasons"][0]
+    assert v3["status"] == d.BAD and st["radar_streak"] == 0
+    assert v3["reasons"] == ["possible rain or snow on radar within 30 km in the last 15 min (hold, 10 min left)"]
     # 16 min after the hit: clear again
     t4 = t2 + timedelta(minutes=16)
     v4 = d.evaluate(cfg, _entry(radar_check=_radar(False, frame_ts=t4 - timedelta(minutes=3))), st, t4)
     assert v4["status"] == d.GOOD
+    cfg.radar_hold_s = 1200             # the reason names the hold that is set
+    v5 = d.evaluate(cfg, _entry(radar_check=_radar(False, frame_ts=t4 - timedelta(minutes=3))), st, t4)
+    assert v5["reasons"] == ["possible rain or snow on radar within 30 km in the last 20 min (hold, 4 min left)"]
 
 
 def _radar_state(cfg, cov, in_ring=False, st=None):
@@ -179,7 +183,7 @@ def test_no_echo_is_clear_only_where_radar_covers_the_ring(cfg):
     v, c = _radar_state(cfg, {"ok": True, "covered_pct": 95.5, "ts": ts})
     assert c["state"] == "ok" and c["detail"].endswith("; radar covers 95.5 % of the ring (MRMS 15:56Z)")
     v, c = _radar_state(cfg, {"ok": True, "covered_pct": 64.0, "ts": ts})
-    assert c["state"] == "unknown" and v["status"] == d.GOOD and v["incomplete"] and "Rain on radar" in v["missing"]
+    assert c["state"] == "unknown" and v["status"] == d.GOOD and v["incomplete"] and "Rain or snow on radar" in v["missing"]
     assert c["detail"].startswith("MRMS: no radar covers 36 % of the 30 km ring (MRMS 15:56Z), so no echo there "
                                   "would show (clear needs 90 % covered)")
     v, c = _radar_state(cfg, {"ok": False, "error": "HTTP 503 for https://noaa-mrms-pds/x", "ts": None})
@@ -202,7 +206,7 @@ def test_coverage_from_an_older_file_counts_only_within_its_bound_and_says_so(cf
     older = {"ok": True, "covered_pct": 100.0, "ts": frame - timedelta(minutes=20), "older": True, "behind_s": 1200}
     cfg.radar_coverage_max_lag_s = 0
     v, c = _radar_state(cfg, older)                     # the strict rule: a radar outage reads "no data"
-    assert c["state"] == "unknown" and v["incomplete"] and "Rain on radar" in v["missing"]
+    assert c["state"] == "unknown" and v["incomplete"] and "Rain or snow on radar" in v["missing"]
     assert "MRMS's file read is 20 min older than the frame, more than VLBA_RADAR_COVERAGE_MAX_LAG allows" in c["detail"]
     cfg.radar_coverage_max_lag_s = 1800
     v, c = _radar_state(cfg, older)
@@ -243,10 +247,10 @@ def test_radar_single_frame_trigger_and_missing_frames(cfg):
     # a missing frame neither clears the streak nor ends the hold early
     st = {"radar_streak": 1}
     v = d.evaluate(cfg, _entry(radar_check=_radar(False, available=False, error="IEM down")), st, NOW)
-    assert st["radar_streak"] == 1 and v["incomplete"] and "Rain on radar" in v["missing"]
+    assert st["radar_streak"] == 1 and v["incomplete"] and "Rain or snow on radar" in v["missing"]
     # an old frame is no data
     v = d.evaluate(cfg, _entry(radar_check=_radar(False, frame_ts=NOW - timedelta(minutes=40))), {}, NOW)
-    assert "Rain on radar" in v["missing"]
+    assert "Rain or snow on radar" in v["missing"]
 
 
 def test_radar_counts_each_frame_once(cfg):

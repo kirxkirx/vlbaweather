@@ -80,7 +80,7 @@ REGIONS: Tuple[Dict[str, Any], ...] = (
 # and the Level III SR_BREF products. Verified -19.5 .. 59 dBZ; the stops at 60 (white) and
 # above are inferred from the station legend bars (pink, magenta, purple, cyan) and from the
 # straight line 55 -> 60 measured up to 59 dBZ: anything that bright is a hail core, far above
-# the 20 dBZ of the ring check, so an error of a few dBZ there changes nothing.
+# the 5 dBZ of the ring check, so an error of a few dBZ there changes nothing.
 PALETTE: Tuple[Tuple[float, Tuple[int, int, int]], ...] = (
     (-30.0, (132, 110, 144)),
     (-25.0, (141, 129, 128)),

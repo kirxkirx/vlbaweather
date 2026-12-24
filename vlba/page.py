@@ -155,7 +155,7 @@ def cuts_text(cfg) -> str:
         checks.append("an NWS warning in effect over the site (%s)" % ", ".join(n.lower() for n in names))
     runs = int(cfg.radar_trigger_after)
     if cfg.check_enabled("radar"):
-        checks.append("rain on radar (an echo of %g dBZ or more within %g km %s, held %s%s)" % (
+        checks.append("rain or snow on radar (an echo of %g dBZ or more within %g km %s, held %s%s)" % (
             cfg.radar_dbz, cfg.radar_km,
             "in one frame" if runs == 1 else "in %s consecutive frames" % ({2: "two", 3: "three"}.get(runs) or runs),
             util.fmt_age(cfg.radar_hold_s),
