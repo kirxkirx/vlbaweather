@@ -171,9 +171,10 @@ def island_ts():
 def caps_doc(times=None):
     """The Hawaii workspace's capabilities; ``times``: the frames the time dimension lists."""
     listed = ",".join(nwsradar._iso_time(t) for t in times) if times else ""
+    newest = times[-1] if times else island_ts()
     return ('<WMS_Capabilities><Layer><Name>hawaii_bref_qcd</Name>'
             '<Dimension name="time" default="%s" units="ISO8601"%s</Layer></WMS_Capabilities>'
-            % (island_ts().strftime("%Y-%m-%dT%H:%M:%SZ"),
+            % (newest.strftime("%Y-%m-%dT%H:%M:%SZ"),
                ' nearestValue="1">%s</Dimension>' % listed if listed else "/>"))
 
 
@@ -1488,16 +1489,16 @@ def test_an_island_frame_before_that_fails_or_has_unknown_colours(cfg, fake_http
     problem of the run (the echo stays unconfirmed, a running streak is not reset); one with a
     colour the decoder does not know inside the ring and no echo decoded there is unusable and
     passed over (audit #90: with an echo decoded there, that echo counts)."""
-    _island_setup(cfg, fake_http, monkeypatch, None)
+    ts = _island_setup(cfg, fake_http, monkeypatch, None)       # (not asked again: the minute may turn)
     now = util.utcnow()
     st = decision.load_state(cfg.state_file)
-    st["sites"]["mk"] = {"radar_streak": 1, "radar_last_frame_ts": (island_ts() - timedelta(minutes=4)).timestamp(),
+    st["sites"]["mk"] = {"radar_streak": 1, "radar_last_frame_ts": (ts - timedelta(minutes=4)).timestamp(),
                          "radar_last_count_ts": (now - timedelta(minutes=4)).timestamp()}
     assert decision.save_state(cfg.state_file, st, now - timedelta(minutes=4)) is None
     run = mvp.run_once(cfg)
     mk = run["sites"][1]
     assert _radar_state(mk)["state"] == "bad" and mk["radar_check"]["earlier"] == []     # the streak goes on
-    assert any("mk radar composite of %s unavailable" % (island_ts() - timedelta(minutes=2)).strftime("%H:%MZ") in e
+    assert any("mk radar composite of %s unavailable" % (ts - timedelta(minutes=2)).strftime("%H:%MZ") in e
                and "not confirmed by this run alone" in e for e in run["errors"]), run["errors"]
 
     def unknown_colour(frame, echo):

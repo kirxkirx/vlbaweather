@@ -328,7 +328,7 @@ def test_placeholder_site_has_unknown_alerts(cfg, run):  # noqa: F811
     banner = html.split('id="alerts"')[1].split("</div>")[0]
     assert "Alerts unknown for" in banner and "Pie Town" in banner
     sec = html.split('id="site-pt"')[1].split('id="site-mk"')[0]
-    assert "Alerts unknown: the NWS alert feed could not be read." in sec
+    assert "Alerts unknown: the site could not be worked out this run." in sec
     assert "No NWS alerts at or near this site" not in sec
 
 

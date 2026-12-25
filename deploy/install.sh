@@ -15,7 +15,8 @@
 #             that env file, else ~RUN_USER/.cache/vlbaweather)
 #   RUN_USER  unprivileged account that runs the generator (default: the sudo caller, else
 #             the owner of this checkout; root is refused)
-#   DRY_RUN=1 print what would be done (renders into a temp dir); no root needed.
+#   DRY_RUN=1 print what would be done (renders into a temp dir); no root needed, unless
+#             only root may read the env file.
 #
 # At run time the env file wins over the unit's own Environment= lines, so an OUT_DIR or
 # CACHE_DIR given here that differs from WEATHER_OUT_DIR / WEATHER_CACHE_DIR in it is
@@ -110,6 +111,12 @@ fi
 # "+" line), and systemd applies the environment files to every command of the unit, so a
 # file the run user can write (LD_PRELOAD=...) would run its code as root.
 ENV_FILES="${ENV_FILES:-$SYSTEM_ENV_FILE}"
+# A preview without root may be unable to read them: it would then show the default paths as if
+# nothing else were set.
+for f in $ENV_FILES; do
+    [ ! -e "$f" ] || [ -r "$f" ] || die "cannot read $f as $(id -un), and it may set the paths.
+       Run the preview as root: sudo DRY_RUN=1 RUN_USER=$RUN_USER $0"
+done
 if [ -e "$RUN_HOME/vlbaweather.env" ]; then
     cat >&2 <<MSG
 WARNING: $RUN_HOME/vlbaweather.env exists, but it is no longer read under systemd: the
@@ -117,24 +124,26 @@ WARNING: $RUN_HOME/vlbaweather.env exists, but it is no longer read under system
          (owned by root, mode 0640, group $RUN_GROUP) and delete it.
 MSG
 fi
-env_lookup() {  # env_lookup KEY: last non-empty KEY=value across the env files, read the way
-                # the cron wrapper reads them (blanks around '=' and the value, a CR and one
-                # pair of surrounding quotes removed)
-    local key="$1" val="" f v
+env_value() {  # env_value FILE KEY: the last non-empty KEY=value of FILE, read the way the cron
+               # wrapper reads it (blanks around '=' and the value, a CR and one pair of
+               # surrounding quotes removed; KEY="" sets nothing)
+    [ -r "$1" ] || return 0
+    sed -n -e 's/\r$//' -e "s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*//p" "$1" \
+        | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/" -e '/^$/d' \
+        | tail -n 1
+}
+env_lookup() {  # env_lookup KEY: its value across the env files (the last file that sets it wins)
+    local val="" f v
     for f in $ENV_FILES; do
-        [ -r "$f" ] || continue
-        v="$(grep -E "^[[:space:]]*${key}[[:space:]]*=[[:space:]]*[^[:space:]]" "$f" | tail -n 1 \
-             | sed -e 's/\r$//' -e "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*//" \
-                   -e 's/[[:space:]]*$//' -e "s/^\"\(.*\)\"$/\1/" -e "s/^'\(.*\)'$/\1/")" || true
-        [ -n "$v" ] && val="$v"
+        v="$(env_value "$f" "$1")"
+        [ -z "$v" ] || val="$v"
     done
     printf '%s' "$val"
 }
 env_source() {  # env_source KEY: the env file whose KEY= is the one env_lookup returns
-    local key="$1" src="" f
+    local src="" f
     for f in $ENV_FILES; do
-        [ -r "$f" ] || continue
-        grep -qE "^[[:space:]]*${key}[[:space:]]*=[[:space:]]*[^[:space:]]" "$f" && src="$f"
+        [ -z "$(env_value "$f" "$1")" ] || src="$f"
     done
     printf '%s' "$src"
 }
@@ -164,10 +173,15 @@ path_from_trusted_file() {  # path_from_trusted_file KEY: stop when the env file
        else can change. Move the $key line to $SYSTEM_ENV_FILE (owned by root, mode 0640,
        group $RUN_GROUP) and rerun."
 }
-canon() {  # canon PATH: ~ expanded (cache dir only; config.py does the same), no trailing
-           # slash, // and /./ collapsed; symlinks are NOT resolved
+canon() {  # canon PATH: a leading ~ or ~RUN_USER becomes RUN_USER's home, as config.py reads it at
+           # run time (another account's ~name stays, and is refused below as not absolute); no
+           # trailing slash, // and /./ collapsed; symlinks are NOT resolved
     local p="$1"
-    [ "${2:-}" = "tilde" ] && p="${p/#\~/$RUN_HOME}"
+    # shellcheck disable=SC2088  # the quoted ~ is the literal text being matched
+    case "$p" in
+        "~" | "~/"*) p="$RUN_HOME${p#\~}" ;;
+        "~$RUN_USER" | "~$RUN_USER/"*) p="$RUN_HOME${p#"~$RUN_USER"}" ;;
+    esac
     case "$p" in
         /*) realpath -m -s -- "$p" 2>/dev/null || printf '%s' "${p%/}" ;;
         *)  printf '%s' "${p%/}" ;;
@@ -180,9 +194,9 @@ path_from_trusted_file WEATHER_CACHE_DIR
 ENV_OUT_DIR="$(env_lookup WEATHER_OUT_DIR)"
 ENV_CACHE_DIR="$(env_lookup WEATHER_CACHE_DIR)"
 [ -z "$ENV_OUT_DIR" ] || ENV_OUT_DIR="$(canon "$ENV_OUT_DIR")"
-[ -z "$ENV_CACHE_DIR" ] || ENV_CACHE_DIR="$(canon "$ENV_CACHE_DIR" tilde)"
+[ -z "$ENV_CACHE_DIR" ] || ENV_CACHE_DIR="$(canon "$ENV_CACHE_DIR")"
 [ -z "$REQ_OUT_DIR" ] || REQ_OUT_DIR="$(canon "$REQ_OUT_DIR")"
-[ -z "$REQ_CACHE_DIR" ] || REQ_CACHE_DIR="$(canon "$REQ_CACHE_DIR" tilde)"
+[ -z "$REQ_CACHE_DIR" ] || REQ_CACHE_DIR="$(canon "$REQ_CACHE_DIR")"
 
 # The env files override the unit's Environment= at run time: a requested path that differs
 # would be created, labelled and opened in ReadWritePaths= here, and then never used.
@@ -232,7 +246,7 @@ not_public() {  # not_public KEY: stop when the file KEY names in the env files 
     local key="$1" f
     f="$(env_lookup "$key")"
     case "$f" in "" | -) return 0 ;; esac
-    f="$(canon "$f" tilde)"
+    f="$(canon "$f")"
     case "$f" in /*) ;; *) f="$REPO/$f" ;; esac       # relative: to the checkout, the run's cwd
     if inside "$f" "$OUT_DIR" || inside "$(realpath -m -- "$f")" "$OUT_REAL"; then
         die "$key=$(printable "$f") lies in the output directory $OUT_DIR, which Apache
@@ -285,9 +299,10 @@ detached() {  # detached CMD...: CMD with stdin from /dev/null, in a new session
     trap - INT TERM
     return "$rc"
 }
-as_run_user() {  # as_run_user CMD: run a shell command as RUN_USER with a bare environment
+as_run_user() {  # as_run_user CMD: run a shell command as RUN_USER with a bare environment, and
+                 # PYTHONNOUSERSITE=1 as in the unit: a module only ~/.local has is missing there
     # no exec: in "mkdir X && chmod 0755 X && test -w X" all three must run
-    local envcmd="cd / && env -i HOME='$RUN_HOME' LOGNAME='$RUN_USER' USER='$RUN_USER' SHELL=/bin/sh PATH=/usr/bin:/bin"
+    local envcmd="cd / && env -i HOME='$RUN_HOME' LOGNAME='$RUN_USER' USER='$RUN_USER' SHELL=/bin/sh PATH=/usr/bin:/bin PYTHONNOUSERSITE=1"
     if [ "$(id -u)" -eq 0 ]; then
         detached su -s /bin/sh "$RUN_USER" -c "$envcmd $1"
     else                          # dry run without root: as this user, with the same env
@@ -300,6 +315,7 @@ if ! as_run_user "/usr/bin/python3 -c 'import PIL'" 2>/dev/null; then
     echo "WARNING: Pillow is not importable by /usr/bin/python3 as $RUN_USER - the page will be" >&2
     echo "         generated WITHOUT radar maps. Install it:  apt install python3-pil" >&2
     echo "         RHEL/Alma/Rocky: dnf install python3-pillow, which comes from EPEL (see README)" >&2
+    echo "         A copy from 'pip install --user' does not count: the unit ignores ~/.local." >&2
 else
     # The map labels want a TrueType font; without one they fall back to Pillow's default
     # font (fixed ~11 px bitmap before Pillow 10.1). Ask Pillow about the renderer's own list.
@@ -438,8 +454,10 @@ selinux_label() {
     if [ "$mode" = "Disabled" ]; then echo "SELinux: disabled, nothing to label"; return; fi
     spec="${OUT_DIR}(/.*)?"
     if command -v semanage >/dev/null 2>&1 && command -v restorecon >/dev/null 2>&1; then
+        # (grep -q leaves at the first match; at the end of a pipe that would break the writer's
+        # pipe, and with pipefail a match could read as none: hence < <(...) here and in render)
         if command -v matchpathcon >/dev/null 2>&1 \
-                && matchpathcon -n "$OUT_DIR" 2>/dev/null | grep -q httpd_sys_content_t; then
+                && grep -q httpd_sys_content_t < <(matchpathcon -n "$OUT_DIR" 2>/dev/null); then
             echo "SELinux ($mode): policy already labels $OUT_DIR httpd_sys_content_t (no fcontext rule needed)"
         elif [ -z "$DRY_RUN" ] && semanage fcontext -l 2>/dev/null | awk -v s="$spec" '$1 == s {f=1} END {exit !f}'; then
             echo "SELinux ($mode): fcontext rule for $spec already present"
@@ -470,7 +488,7 @@ render() {  # render SRC DEST MODE: fill placeholders, install only if changed
         -e "s|__OUT_DIR__|$(sed_escape "$OUT_DIR")|g" \
         -e "s|__CACHE_DIR__|$(sed_escape "$CACHE_DIR")|g" \
         "$src" > "$tmp"
-    if grep -v '^[[:space:]]*#' "$tmp" | grep -q '__[A-Z_]*__'; then
+    if grep -q '__[A-Z_]*__' < <(grep -v '^[[:space:]]*#' "$tmp"); then
         left="$(grep -v '^[[:space:]]*#' "$tmp" | grep -o '__[A-Z_]*__' | sort -u | tr '\n' ' ')"
         rm -f "$tmp"; die "unrendered placeholder in $src: $left"
     fi

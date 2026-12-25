@@ -15,7 +15,8 @@ twice:
 
 ``load`` gets the newest frame: NOAA's, and where NOAA has none of the last ``LATE_S`` seconds
 the newer of NOAA's and IEM's. Only when neither source has one is the copy of an earlier run
-reused, as before (``weather.radar.load_frame``). ``Earlier`` gets the frames before the
+reused, as before (``weather.radar.load_frame``): a late file of NOAA's is judged by its own
+age and brings the radar coverage of its time, without which a ring is never "clear". ``Earlier`` gets the frames before the
 newest that confirm an echo, from either source: both write the same data, so it does not
 matter which one a frame came from.
 """

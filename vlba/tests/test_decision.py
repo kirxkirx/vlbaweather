@@ -172,6 +172,24 @@ def test_radar_needs_two_consecutive_runs_then_holds(cfg):
     assert v5["reasons"] == ["possible rain or snow on radar within 30 km in the last 20 min (hold, 4 min left)"]
 
 
+def test_the_last_minute_of_a_hold_and_an_echo_in_one_frame_read_right(cfg):
+    """Texts seen on the page: "(hold, just now left)" in the last minute of a hold, and "on 1
+    consecutive frames" for a new echo while the hold of the last one runs."""
+    st = {"radar_last_hit_ts": (NOW - timedelta(seconds=cfg.radar_hold_s - 20)).timestamp()}
+    v = d.evaluate(cfg, _entry(radar_check=_radar(False)), dict(st), NOW)
+    assert v["reasons"] == ["possible rain or snow on radar within 30 km in the last 15 min "
+                            "(hold, less than 1 min left)"]
+    radar = [c for c in v["checks"] if c["key"] == "radar"][0]
+    assert radar["detail"].endswith("held 15 min after the last confirmed echo (less than 1 min left)")
+    v = d.evaluate(cfg, _entry(radar_check=_radar(True)), dict(st), NOW)
+    radar = [c for c in v["checks"] if c["key"] == "radar"][0]
+    assert radar["state"] == "bad" and "echo within 30 km in one frame (nearest" in radar["detail"]
+    st = {"glm_last_hit_ts": (NOW - timedelta(seconds=cfg.glm_hold_s - 20)).timestamp()}
+    v = d.evaluate(cfg, _entry(), st, NOW)
+    assert v["reasons"] == ["lightning within 50 km 29 min ago (hold, less than 1 min left)"]
+    assert d._fmt_ago(20) == "just now" and d._fmt_ago(300) == "5 min ago" and d._fmt_left(60) == "1 min left"
+
+
 def _radar_state(cfg, cov, in_ring=False, st=None):
     v = d.evaluate(cfg, _entry(radar_check=_radar(in_ring, coverage=cov)), {} if st is None else st, NOW)
     return v, [c for c in v["checks"] if c["key"] == "radar"][0]

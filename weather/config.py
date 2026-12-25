@@ -702,11 +702,16 @@ class Config:
             raise ValueError("WEATHER_TILE_ZOOM must be 5..12")
         self._check_sites()
         if not (0 <= self.alert_fill_alpha <= 255 and 0 <= self.radar_alpha <= 255):
-            raise ValueError("alpha values must be 0..255")
+            raise ValueError("WEATHER_ALERT_FILL_ALPHA and WEATHER_RADAR_ALPHA must be 0..255")
         if self.refresh_seconds < 30:
             raise ValueError("WEATHER_REFRESH_SECONDS must be >= 30")
         if not self.user_agent.strip():
             raise ValueError("WEATHER_USER_AGENT must not be empty (api.weather.gov requires it)")
+        try:
+            self.user_agent.encode("latin-1")
+        except UnicodeEncodeError as e:     # no request of any run would ever be sent
+            raise ValueError("WEATHER_USER_AGENT: an HTTP header cannot carry %r; use plain ASCII"
+                             % self.user_agent[e.start:e.end]) from None
         bad = _UA_PLACEHOLDER.search(self.user_agent)
         if bad:
             raise ValueError(

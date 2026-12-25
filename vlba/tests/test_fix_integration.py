@@ -8,7 +8,7 @@ import pytest
 
 import make_vlba_page as mvp
 from weather import geo, roads
-from vlba.tests.conftest import MK, PT
+from vlba.tests.conftest import MK, PT, SC
 from vlba.tests.test_main import _island_setup, _mrms_result, _quiet_glm, _radar_state, add_routes, island_png
 
 
@@ -70,7 +70,23 @@ def test_an_island_site_without_a_map_frame_is_not_read_on_the_mrms_grid(cfg, fa
     assert _radar_state(mk)["state"] == "unknown", _radar_state(mk)
     assert mk["radar_check"]["source"] != "MRMS" and mk["verdict"]["incomplete"]
     assert pt["radar_check"]["source"] == "MRMS" and _radar_state(pt)["state"] == "ok"
-    assert mvp._in_mrms_grid(cfg, MK) is False and mvp._in_mrms_grid(cfg, PT) is True
+    assert mvp._in_mrms_grid(MK) is False and mvp._in_mrms_grid(PT) is True
+
+
+def test_a_wide_map_does_not_take_the_composite_from_st_croix(cfg, monkeypatch):
+    """The map of 320 miles around it reaches into the MRMS grid, 230 km north of the antenna;
+    its radar check then scanned MRMS where that has no cell."""
+    cfg.map_miles = 320
+    frame = geo.MapFrame(SC["lat"], SC["lon"], cfg.map_km, cfg.map_px, 6)
+    assert geo.bbox_intersects(tuple(frame.bbox), geo.MRMS_BBOX) and not mvp._in_mrms_grid(SC)
+    asked = []
+
+    def fetch(cfg, cache, site, frame, now=None):
+        asked.append(site["slug"])
+        return {"ok": False, "stale": False, "error": "no answer", "age_s": None, "ts": None, "label": "San Juan composite"}
+    monkeypatch.setattr(mvp.nwsradar, "fetch", fetch)
+    bits = mvp._radar_for_site(cfg, None, {"errors": []}, SC, frame, {"ok": True, "image": object()})
+    assert asked == ["sc"] and bits["check"]["source"] == "San Juan composite" and not bits["check"]["available"]
 
 
 # ---- the road feed (parent library; vlbaweather has it off): a DTD in any encoding ----------

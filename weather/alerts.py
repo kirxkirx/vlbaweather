@@ -35,7 +35,7 @@ import time
 from datetime import datetime, timezone
 from typing import Dict, Iterable, List, Optional, Tuple
 
-from . import geo, http, util
+from . import geo, http, states, util
 
 log = logging.getLogger("weather.alerts")
 
@@ -545,8 +545,10 @@ def _unread_stub(feature) -> dict:
 
 def fetch_active(cfg, cache) -> dict:
     """Active alerts for the states and territories in ``cfg.alert_area_codes``. ttl 0 = ask
-    NWS every run; on failure the last good feed is reused for ``cfg.alerts_max_stale``
-    (flagged stale) so a hiccup does not silently blank the alerts banner.
+    NWS every run; on failure the last good feed of the same areas is reused for
+    ``cfg.alerts_max_stale`` (flagged stale) so a hiccup does not silently blank the alerts
+    banner. (After a change of the sites, a copy for the old areas would say "no alerts" of a
+    state it was never asked for.)
     ``cfg.alert_color_overrides`` (from ``WEATHER_ALERT_COLORS``) replaces the colour of the
     named events, case-insensitively. A feature that cannot be read is counted in
     ``count_unread`` and in ``error`` (the feed stays ok) and kept as a stub, see
@@ -556,8 +558,8 @@ def fetch_active(cfg, cache) -> dict:
     try:
         areas = ",".join(_area_codes(cfg))
         url = "%s/alerts/active?area=%s" % (BASE, areas)
-        res = http.cached_json(cfg, cache, "alerts", url, ttl=0, max_stale=cfg.alerts_max_stale,
-                               validate=_valid_feed)
+        res = http.cached_json(cfg, cache, "alerts/%s" % areas, url, ttl=0,
+                               max_stale=cfg.alerts_max_stale, validate=_valid_feed)
     except Exception as e:  # noqa: BLE001 — never let the feed take the page down
         out["error"] = "%s: %s" % (type(e).__name__, e)
         log.error("alerts fetch crashed: %s", out["error"])
@@ -577,9 +579,11 @@ def fetch_active(cfg, cache) -> dict:
     overrides = _color_overrides(cfg)
     kept = []
     unread = 0
-    for f in features:
+    for n, f in enumerate(features):
         try:
             rec = normalize(f)
+            if rec["status"] is None or rec["message_type"] is None:
+                raise ValueError("no readable status or message type")  # not "a test": unknown
         except Exception as e:  # noqa: BLE001 — one odd feature must not drop the rest
             log.warning("malformed alert feature, kept as an alert that cannot be placed: %s", e)
             unread += 1
@@ -587,6 +591,9 @@ def fetch_active(cfg, cache) -> dict:
             continue
         if _is_live(rec, now):
             rec["color"] = overrides.get(rec["event"].lower(), rec["color"])
+            # the map says which alerts it drew by their ids: without one, a shaded alert would
+            # be missing from the list and the legend
+            rec["id"] = rec["id"] or "feature-%d" % n
             kept.append(rec)
         else:
             log.debug("dropping %s (%s/%s, ends %s)", rec.get("event"), rec.get("status"),
@@ -726,8 +733,10 @@ def _zone_geometry(cfg, cache, zone_id: str, url: str, memo: Dict[str, Optional[
 
 def resolve_geometries(cfg, cache, alerts: Optional[Iterable[dict]]) -> None:
     """Give zone-based alerts (``geometry is None``) a shape: the union of their zones'
-    outlines. Mutates the records in place. Zones that fail stay missing; an alert whose
-    zones all fail keeps ``geometry None`` and is still listed AT a site via zone ids.
+    outlines. Mutates the records in place. Zones that fail stay missing, and the record names
+    them (``zones_missing``: ``site_alerts`` must not take the shape for the whole one); an
+    alert whose zones all fail keeps ``geometry None`` and is still listed AT a site via zone
+    ids.
 
     Outlines already on disk are always used. New ones are fetched, in the alerts' order
     (warnings first), only while ``ZONE_BUDGET_KEEP`` of the run's network budget is left;
@@ -742,6 +751,7 @@ def resolve_geometries(cfg, cache, alerts: Optional[Iterable[dict]]) -> None:
         if not urls:
             continue
         geoms = []
+        without: List[str] = []         # the zones whose outline could not be had
         missing = False
         for url in urls:
             ref = zone_ref(url)
@@ -749,6 +759,7 @@ def resolve_geometries(cfg, cache, alerts: Optional[Iterable[dict]]) -> None:
                 # not a zone of api.weather.gov: never fetched; its id still counts for
                 # the zone match (normalize), so the alert is not lost
                 log.debug("%s: zone address %.60r not used for the outline", a.get("event"), url)
+                without.extend(_zone_ids([url]) or [""])
                 continue
             g = _zone_geometry(cfg, cache, ref[1], url, memo, _may_fetch_zones())
             if g is _DEFERRED:
@@ -756,6 +767,8 @@ def resolve_geometries(cfg, cache, alerts: Optional[Iterable[dict]]) -> None:
                 break
             if g is not None:
                 geoms.append(g)
+            else:
+                without.append(ref[1])
         if missing:
             deferred += 1
             continue
@@ -771,6 +784,8 @@ def resolve_geometries(cfg, cache, alerts: Optional[Iterable[dict]]) -> None:
         a["geometry"] = merged
         a["geometry_source"] = "zones"
         a["bbox"] = geo.geometry_bbox(merged)
+        if without:
+            a["zones_missing"] = without
     if deferred:
         log.warning("zone outlines: %d alert(s) left without a shape in this run, to keep "
                     "half of the network budget for the forecasts; later runs fetch the rest",
@@ -807,6 +822,13 @@ def _listed_zone_ids(a: dict) -> set:
             if isinstance(z, str) and ZONE_ID_RE.match(z)}
 
 
+def _may_lie_in(zone_ids: Iterable[str], areas: Optional[Iterable[str]]) -> bool:
+    """Whether one of the zones may lie in one of ``areas`` (the states and marine areas on a
+    map; None: not known). A zone's id starts with the code of its area."""
+    return areas is None or any(z[:2] in areas or not (z[:2] in states.STATE_BOXES or z[:2] in states.MARINE_BOXES)
+                                for z in zone_ids)
+
+
 def site_alerts(alerts: Optional[Iterable[dict]], site, meta, frame) -> dict:
     """Split ``alerts`` for one site into ``at`` and ``candidates`` (not at, but the
     shape's bbox touches the map frame — the renderer decides "near" from what actually
@@ -817,17 +839,27 @@ def site_alerts(alerts: Optional[Iterable[dict]], site, meta, frame) -> dict:
 
     ``skipped`` lists the event names (None for an alert without one) of the alerts that
     could not be classified for this site: neither "at" nor "not at" is known for them. That
-    is an alert without a shape that lists no zone, or one without a shape when the site's
-    own zones are unknown, or one whose test failed and whose zone list does not name the
-    site. A caller that acts on "no alert here" must read this list: a skipped alert is
-    not an absent one. Everything done per alert sits inside one guard, so no alert,
-    however malformed, raises for a site."""
+    is an alert without a shape that lists no zone, or one without a shape (or with only a
+    part of it) when the site's own zones are unknown, or one whose test failed and whose zone
+    list does not name the site. A caller that acts on "no alert here" must read this list: a
+    skipped alert is not an absent one.
+
+    ``maybe_near`` lists the alerts that are certainly not "at", but lack the outline of a zone
+    in a state (or marine area) on the site's map: one that the renderer does not find on the
+    map either may be near all the same. "None nearby" may be said only without such an alert.
+    (The bbox cannot tell: with one outline west of the map and one east of it, it touches the
+    map that neither of them reaches.)
+
+    Everything done per alert sits inside one guard, so no alert, however malformed, raises
+    for a site."""
     lon, lat = _site_lonlat(site)
     zone_ids = _site_zone_ids(meta)
     frame_bbox = getattr(frame, "bbox", None) if frame is not None else None
     at: List[dict] = []
     near: List[dict] = []
     skipped: List[Optional[str]] = []
+    maybe_near: List[dict] = []
+    areas: Optional[List[str]] = None       # the states and marine areas on the map
     for a in alerts or []:
         if not isinstance(a, dict):
             continue
@@ -837,19 +869,28 @@ def site_alerts(alerts: Optional[Iterable[dict]], site, meta, frame) -> dict:
             # the shapes were checked once, in normalize and resolve_geometries (geometry_ok);
             # a test that still fails ends in the guard below
             geometry = a.get("geometry")
+            unshaped: List[str] = []        # the zones that are missing in the shape
             if a.get("geometry_source") != "polygon" or geometry is None:
                 listed = _listed_zone_ids(a)
                 here = bool(zone_ids.intersection(listed))
-                # no shape: only the zone list can place it, and only with both sides known
-                placed = geometry is not None or bool(listed and zone_ids)
+                unshaped = sorted(listed) if geometry is None else list(a.get("zones_missing") or [])
+                # no shape, or not all of it: only the zone list can place it, and only with
+                # both sides known
+                placed = (geometry is not None and not unshaped) or bool(listed and zone_ids)
             if not here and geometry is not None:
                 here = geo.point_in_geometry(lon, lat, geometry)
             if here:
                 at.append(a)
-            elif not placed:
-                skipped.append(_event_name(a))
-            elif geo.bbox_intersects(a.get("bbox"), frame_bbox):
+                continue
+            if geo.bbox_intersects(a.get("bbox"), frame_bbox):
                 near.append(a)
+            if not placed:
+                skipped.append(_event_name(a))
+            elif unshaped:
+                if areas is None and frame_bbox is not None:
+                    areas = states.areas_touching([frame_bbox])
+                if _may_lie_in(unshaped, areas):
+                    maybe_near.append(a)
         except Exception as e:  # noqa: BLE001 — bad coordinates in one alert
             log.warning("alert %.80r could not be tested for this site: %s", a.get("id"), e)
             try:
@@ -863,4 +904,5 @@ def site_alerts(alerts: Optional[Iterable[dict]], site, meta, frame) -> dict:
     if skipped:
         log.warning("%d alert(s) could not be placed for this site: %s", len(skipped),
                     ", ".join(sorted({e or "unnamed" for e in skipped})))
-    return {"at": sort_alerts(at), "candidates": sort_alerts(near), "skipped": skipped}
+    return {"at": sort_alerts(at), "candidates": sort_alerts(near), "skipped": skipped,
+            "maybe_near": maybe_near}

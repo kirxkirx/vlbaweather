@@ -18,8 +18,9 @@
 #             env files, else ~RUN_USER/.cache/vlbaweather.
 #   RUN_USER  account that runs the job (default: the sudo caller, else the owner of this
 #             checkout; root is refused).
-#   DRY_RUN=1 print what would be done and change nothing (no root needed). The files it
-#             would write (env file, crontab, Apache snippet) go to a temp dir for review.
+#   DRY_RUN=1 print what would be done and change nothing (no root needed, unless only root
+#             may read an env file). The files it would write (env file, crontab, Apache
+#             snippet) go to a temp dir for review.
 #
 # Steps (idempotent: rerun it after an update that touched deploy/):
 #   1. resolve the user and the paths; an OUT_DIR / CACHE_DIR that contradicts an env file
@@ -128,11 +129,17 @@ fi
 # ---- 1. paths: argument / environment, else the env files, else the default ---------------
 # The files the cron wrapper loads before every run, in its order (later wins).
 ENV_FILES="${ENV_FILES:-$SYSTEM_ENV_FILE $RUN_HOME/vlbaweather.env}"
-# The wrapper skips an env file that is not owned by root or RUN_USER, or that it, what it
+# A preview without root may be unable to read them: it would then show the default paths as if
+# nothing else were set.
+for f in $ENV_FILES; do
+    [ ! -e "$f" ] || [ -r "$f" ] || die "cannot read $f as $(id -un), and it may set the paths.
+       Run the preview as root: sudo DRY_RUN=1 RUN_USER=$RUN_USER $0"
+done
+# The wrapper refuses an env file that is not owned by root or RUN_USER, or that it, what it
 # links to, or their directories are writable by group or others (a home file written with
-# umask 002, say). Its settings would then stop applying with only a line in the cron log:
-# say so here. wrapper_skips FILE: the wrapper's rule (env_file_trusted), seen as RUN_USER.
-wrapper_skips() {
+# umask 002, say), and then does not run the generator. That is one line in the cron log: say
+# so here. wrapper_refuses FILE: the wrapper's rule (env_file_trusted), seen as RUN_USER.
+wrapper_refuses() {
     local f="$1" t p uid mode run_uid
     run_uid="$(id -u "$RUN_USER")"
     t="$(readlink -f -- "$f" 2>/dev/null)" || t=""
@@ -146,34 +153,36 @@ wrapper_skips() {
     return 1
 }
 for envf in $ENV_FILES; do
-    if [ -f "$envf" ] && wrapper_skips "$envf"; then
-        echo "WARNING: the cron wrapper skips the env file $(printable "$envf") (owner" \
+    if [ -f "$envf" ] && wrapper_refuses "$envf"; then
+        echo "WARNING: the cron wrapper refuses the env file $(printable "$envf") (owner" \
              "$(stat -L -c %U -- "$envf" 2>/dev/null || echo ?), mode $(stat -L -c %a -- "$envf" 2>/dev/null || echo ?)):" \
              "it, what it links to, or its directory is not owned by root or $RUN_USER, or is" \
-             "writable by group or others, so its settings do not apply. Fix the owner or" \
-             "mode (e.g. chmod go-w '$(printable "$envf")') and rerun." >&2
+             "writable by group or others, and does not run the generator without it. Fix the" \
+             "owner or mode (e.g. chmod go-w '$(printable "$envf")') and rerun." >&2
     fi
 done
-# env_lookup, env_source and canon are the same as in deploy/install.sh (a test keeps them
-# identical); they read the env files the way the wrapper parses them.
-env_lookup() {  # env_lookup KEY: last non-empty KEY=value across the env files, read the way
-                # the cron wrapper reads them (blanks around '=' and the value, a CR and one
-                # pair of surrounding quotes removed)
-    local key="$1" val="" f v
+# env_value, env_lookup, env_source and canon are the same as in deploy/install.sh (a test
+# keeps them identical); they read the env files the way the wrapper parses them.
+env_value() {  # env_value FILE KEY: the last non-empty KEY=value of FILE, read the way the cron
+               # wrapper reads it (blanks around '=' and the value, a CR and one pair of
+               # surrounding quotes removed; KEY="" sets nothing)
+    [ -r "$1" ] || return 0
+    sed -n -e 's/\r$//' -e "s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*//p" "$1" \
+        | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/" -e '/^$/d' \
+        | tail -n 1
+}
+env_lookup() {  # env_lookup KEY: its value across the env files (the last file that sets it wins)
+    local val="" f v
     for f in $ENV_FILES; do
-        [ -r "$f" ] || continue
-        v="$(grep -E "^[[:space:]]*${key}[[:space:]]*=[[:space:]]*[^[:space:]]" "$f" | tail -n 1 \
-             | sed -e 's/\r$//' -e "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*//" \
-                   -e 's/[[:space:]]*$//' -e "s/^\"\(.*\)\"$/\1/" -e "s/^'\(.*\)'$/\1/")" || true
-        [ -n "$v" ] && val="$v"
+        v="$(env_value "$f" "$1")"
+        [ -z "$v" ] || val="$v"
     done
     printf '%s' "$val"
 }
 env_source() {  # env_source KEY: the env file whose KEY= is the one env_lookup returns
-    local key="$1" src="" f
+    local src="" f
     for f in $ENV_FILES; do
-        [ -r "$f" ] || continue
-        grep -qE "^[[:space:]]*${key}[[:space:]]*=[[:space:]]*[^[:space:]]" "$f" && src="$f"
+        [ -z "$(env_value "$f" "$1")" ] || src="$f"
     done
     printf '%s' "$src"
 }
@@ -203,10 +212,15 @@ path_from_trusted_file() {  # path_from_trusted_file KEY: stop when the env file
        else can change. Move the $key line to $SYSTEM_ENV_FILE (owned by root, mode 0640,
        group $RUN_GROUP) and rerun."
 }
-canon() {  # canon PATH: ~ expanded (cache dir only; config.py does the same), no trailing
-           # slash, // and /./ collapsed; symlinks are NOT resolved
+canon() {  # canon PATH: a leading ~ or ~RUN_USER becomes RUN_USER's home, as config.py reads it at
+           # run time (another account's ~name stays, and is refused below as not absolute); no
+           # trailing slash, // and /./ collapsed; symlinks are NOT resolved
     local p="$1"
-    [ "${2:-}" = "tilde" ] && p="${p/#\~/$RUN_HOME}"
+    # shellcheck disable=SC2088  # the quoted ~ is the literal text being matched
+    case "$p" in
+        "~" | "~/"*) p="$RUN_HOME${p#\~}" ;;
+        "~$RUN_USER" | "~$RUN_USER/"*) p="$RUN_HOME${p#"~$RUN_USER"}" ;;
+    esac
     case "$p" in
         /*) realpath -m -s -- "$p" 2>/dev/null || printf '%s' "${p%/}" ;;
         *)  printf '%s' "${p%/}" ;;
@@ -217,9 +231,9 @@ path_from_trusted_file WEATHER_CACHE_DIR
 ENV_OUT_DIR="$(env_lookup WEATHER_OUT_DIR)"
 ENV_CACHE_DIR="$(env_lookup WEATHER_CACHE_DIR)"
 [ -z "$ENV_OUT_DIR" ] || ENV_OUT_DIR="$(canon "$ENV_OUT_DIR")"
-[ -z "$ENV_CACHE_DIR" ] || ENV_CACHE_DIR="$(canon "$ENV_CACHE_DIR" tilde)"
+[ -z "$ENV_CACHE_DIR" ] || ENV_CACHE_DIR="$(canon "$ENV_CACHE_DIR")"
 [ -z "$REQ_OUT_DIR" ] || REQ_OUT_DIR="$(canon "$REQ_OUT_DIR")"
-[ -z "$REQ_CACHE_DIR" ] || REQ_CACHE_DIR="$(canon "$REQ_CACHE_DIR" tilde)"
+[ -z "$REQ_CACHE_DIR" ] || REQ_CACHE_DIR="$(canon "$REQ_CACHE_DIR")"
 
 # The wrapper loads the env files before every run, so a requested path that differs from
 # theirs would be created here and then never used.
@@ -274,7 +288,7 @@ not_public() {  # not_public KEY: stop when the file KEY names in the env files 
     local key="$1" f
     f="$(env_lookup "$key")"
     case "$f" in "" | -) return 0 ;; esac
-    f="$(canon "$f" tilde)"
+    f="$(canon "$f")"
     case "$f" in /*) ;; *) f="$REPO/$f" ;; esac       # relative: to the checkout, the run's cwd
     if inside "$f" "$OUT_DIR" || inside "$(realpath -m -- "$f")" "$OUT_REAL"; then
         die "$key=$(printable "$f") lies in the output directory $OUT_DIR, which Apache
@@ -541,9 +555,7 @@ ensure_env_file() {  # ensure_env_file SRC DEST: DEST = SRC + the missing path l
     local src="$1" dest="$2" add="" key val mode existed=""
     [ -e "$src" ] && existed=1
     for key in WEATHER_OUT_DIR WEATHER_CACHE_DIR; do
-        if [ -r "$src" ] && grep -qE "^[[:space:]]*${key}=[[:space:]]*[^[:space:]]" "$src"; then
-            continue
-        fi
+        [ -z "$(env_value "$src" "$key")" ] || continue
         if [ "$key" = WEATHER_OUT_DIR ]; then val="$OUT_DIR"; else val="$CACHE_DIR"; fi
         add="${add}${key}=${val}"$'\n'
     done
@@ -664,8 +676,11 @@ WARNING: no running cron daemon found (looked for cronie/crond, cron, fcron, dcr
            $GENTOO_CRON_FIX
 MSG
 fi
+# (grep -q leaves at the first match; at the end of a pipe that would break the writer's
+# pipe, and with pipefail a match could read as none: hence < <(...) here and in render)
 if command -v rc-update >/dev/null 2>&1 \
-        && ! rc-update show 2>/dev/null | grep -Eq '^[[:space:]]*(cronie|dcron|fcron|cron|vixie-cron|busybox-crond)[[:space:]]*\|'; then
+        && ! grep -Eq '^[[:space:]]*(cronie|dcron|fcron|cron|vixie-cron|busybox-crond)[[:space:]]*\|' \
+            < <(rc-update show 2>/dev/null); then
     echo "WARNING: no cron service is in an OpenRC runlevel (rc-update show), so cron will not" \
          "start after a reboot: rc-update add cronie default" >&2
 fi
@@ -680,7 +695,7 @@ render() {  # render SRC DEST MODE: fill placeholders, install only if changed
         -e "s|__REPO__|$(sed_escape "$REPO")|g" \
         -e "s|__USER__|$(sed_escape "$RUN_USER")|g" \
         "$src" > "$tmp"
-    if grep -v '^[[:space:]]*#' "$tmp" | grep -q '__[A-Z_]*__'; then
+    if grep -q '__[A-Z_]*__' < <(grep -v '^[[:space:]]*#' "$tmp"); then
         left="$(grep -v '^[[:space:]]*#' "$tmp" | grep -o '__[A-Z_]*__' | sort -u | tr '\n' ' ')"
         die "unrendered placeholder in $src: $left"
     fi
@@ -704,13 +719,14 @@ else
     echo "running the generator once as $RUN_USER through the cron wrapper (the first run" \
          "fetches basemap tiles for all twelve sites: allow a few minutes)"
     rc=0
+    : > "$WORK/first-run"                          # its time: is status.json of this run?
     detached su -s /bin/sh "$RUN_USER" -c "$FIRST_RUN" || rc=$?
     if [ "$rc" -eq 0 ]; then
         echo "first run: exit status 0"
     else
         echo "WARNING: the first run exited with status $rc (see the lines above)" >&2
     fi
-    if [ -r "$OUT_DIR/status.json" ]; then
+    if [ -r "$OUT_DIR/status.json" ] && [ "$OUT_DIR/status.json" -nt "$WORK/first-run" ]; then
         as_run_user "$PY -c 'import json, sys
 d = json.load(open(sys.argv[1]))
 print(\"status.json: ok=%s page_written=%s problems: %s\" % (

@@ -102,7 +102,7 @@ see `vlbaweather.env.example`):
 
 | Check | BAD when | ttustatus origin |
 |---|---|---|
-| NWS warning over the site | an alert AT the site (its polygon contains the antenna, or a zone product lists the antenna's forecast / county / fire zone) whose product is one of `VLBA_VETO_EVENTS`: Tornado, Dust Storm, High Wind, Extreme Wind, Hurricane, Typhoon, Tropical Storm, Blizzard, Winter Storm, Ice Storm, Snow Squall and Lake Effect Snow Warning (`VLBA_VETO_EVENTS=none` switches the check off). A warning issued ahead of its onset counts from 45 min before the onset (ttustatus's 15 min plus the 30-minute run interval, so the page is BAD at least 15 min before every onset) and is shown as *scheduled* until then. It counts until its end, or until NWS cancels or replaces it; one without an end ("until further notice") counts while NWS lists it. If a run cannot fetch the alert feed, the last good copy is used for up to 40 min, so one failed run does not drop a warning in effect. Without the site's NWS metadata, or with metadata that names no zone, its zones are unknown and the check has no data; so it has when an alert that could be one of these products cannot be placed (no usable polygon and no zone list), when the alerts cannot be classified for the site, or when `WEATHER_ALERT_AREAS` leaves out the site's state | the three-event veto (Tornado, Dust Storm, High Wind Warning) with its 15-min onset lead (45 min here, for the 30-minute runs); the wind and snowstorm products added here |
+| NWS warning over the site | an alert AT the site (its polygon contains the antenna, or a zone product lists the antenna's forecast / county / fire zone) whose product is one of `VLBA_VETO_EVENTS`: Tornado, Dust Storm, High Wind, Extreme Wind, Hurricane, Typhoon, Tropical Storm, Blizzard, Winter Storm, Ice Storm, Snow Squall and Lake Effect Snow Warning (`VLBA_VETO_EVENTS=none` switches the check off). A warning issued ahead of its onset counts from 45 min before the onset (ttustatus's 15 min plus the 30-minute run interval, so the page is BAD at least 15 min before every onset) and is shown as *scheduled* until then. It counts until its end, or until NWS cancels or replaces it; one without an end ("until further notice") counts while NWS lists it. If a run cannot fetch the alert feed, the last good copy is used for up to 40 min, so one failed run does not drop a warning in effect. Without the site's NWS metadata, or with metadata that names no zone, its zones are unknown and the check has no data; so it has when an alert that could be one of these products cannot be placed (no usable polygon and no zone list), when the alerts cannot be classified for the site, or when `WEATHER_ALERT_AREAS` leaves out the site's state | the two-event veto (Tornado, Dust Storm Warning) with its 15-min onset lead (45 min here, for the 30-minute runs); the wind products (the High Wind Warning, which ttustatus only shows since 2026-11-28, included) and the snowstorm products added here |
 | Rain or snow on radar | an echo of 5 dBZ or more (`VLBA_RADAR_DBZ`: the weakest echo the maps draw, so every echo drawn inside the ring counts; the echo of snow is often weaker than the 20 dBZ of light rain; a weak echo can also be false, or not reach the ground) within 30 km in **two consecutive radar frames** (the first is shown as *watch: unconfirmed* when the frame before it was read and showed no echo; an echo that no earlier frame could be read to confirm is "no data"), then held for 15 min after the last confirmed echo. Where the newest frame shows an echo in the ring, the run also reads the frame before it and counts it first, so one run confirms an echo by itself: frames of runs 30 min apart are not consecutive. A frame whose ring holds the same data as the frame counted last is no new observation (the composites are written every 2 min, but a radar completes a scan only every 4.5-10 min): the run passes over it for an older one, up to `VLBA_RADAR_STALE` (20 min) before the newest frame. With runs 30 min apart, the hold shows only on a run started by hand in between. Each frame counts once: a frame an earlier run already saw, or the last good one reused after a failed fetch, is no new evidence, and frames either side of an outage are not consecutive. A frame of unknown time is never clear. At Mauna Kea and St. Croix a pixel of a colour the decoder does not recognise within the ring makes "no echo" "no data" (an echo decoded beside it counts); where such pixels cannot be placed on the map, the check is "no data". No echo is clear only where radar covers the ring: MRMS's own data of the frame must show radar coverage over at least 90 % of it (`VLBA_RADAR_MIN_COVERAGE`), else the check is "no data" (a radar outage, coverage that could not be read, or an echo in the ring in MRMS's file that the frame does not show; while NOAA's feed is late, a file up to 1 h older than the frame stands in, the check then marked stale: `VLBA_RADAR_COVERAGE_MAX_LAG`, 0 = never); an echo counts either way, and a new frame without an echo restarts the count whatever its coverage | 30 km / 5 dBZ ring, `RADAR_TRIGGER_AFTER=2` (a failed fetch never counts there either), 15-min freeze |
 | Lightning | a GOES GLM flash within 50 km in the last 30 minutes. Each run examines the last 31 minutes (the 30-minute window, the run interval, plus 1 minute of the previous run's): no granule whose flashes could still count goes unexamined, and a late run reaches back as far as the hold, no further (anything older can no longer count); one that does not arrive is fetched again, first of all, by the next run, once, unless its flashes are past the 30 min by then, and a run that misses one is marked partial. Bad for 30 min after the last flash; a flash in the window that is older than that no longer counts. A flash counts even when a satellite's data is incomplete; "clear" needs one covering satellite's complete window (its newest granule at most `VLBA_GLM_MAX_LAG`, 5 min, before the run, no more than 2 min in a row unpublished, its listing whole), else the check is "no data" | 50 km ring, 30-min cool-off; day and night here |
 | Precipitation probability | above 20 % this hour or next (no value for this hour is "no data", as in the thunder and cloud checks) | `NWS_PRECIP_MAX` |
@@ -128,8 +128,7 @@ verdict rests on the forecast, the radar, GLM and the warnings. A qualifying sta
 without a recent report is "no data" (GOOD?). The
 forecast checks read the raw NWS gridpoint for the antenna's own grid cell; NWS offices
 update it a few times a day (2 to 6 h apart, measured), so a forecast is "no data" only
-when its update is older than 12 h (`VLBA_NWS_STALE_MIN`; ttustatus uses 150 min for a
-single office). A malformed, empty or absent gridpoint series is "no data" too: *n/a* is
+when its update is older than 12 h (`VLBA_NWS_STALE_MIN`, ttustatus's limit too). A malformed, empty or absent gridpoint series is "no data" too: *n/a* is
 only for a series the office is known not to produce (listed in `vlba/sites.py`: thunder at
 Honolulu; thunder, snowfall and ice at San Juan; ice at Tucson). A radar frame older than
 20 min (a frame of unknown time counts as old as the cached copy it came from) or dated more
@@ -176,7 +175,8 @@ another array); without them the twelve sites are used.
 ```
 make_vlba_page.py        entry point: one run (lock, budget, alerts, MRMS frame, GLM, per
                          antenna: NWS products, gridpoint, station, sun, radar ring, GLM
-                         view, verdict, maps; state file; index.html + status.json)
+                         view, verdict, maps; state file; the text forecasts, which no
+                         check reads; index.html + status.json)
 vlba/
   config.py              VlbaConfig: the parent's WEATHER_* settings (some defaults changed)
                          plus every VLBA_* setting, validated at startup
@@ -243,7 +243,8 @@ of every antenna and theme and the NWS station and zone lookups: a few minutes (
 2026-10-12), during which `run_local.sh` serves a "no page yet" placeholder that reloads
 itself. Later runs take a minute or two (47-110 s on 2026-10-14), about 30 s of it the GLM
 granules. `INTERVAL=300 ./run_local.sh` regenerates every 5 minutes instead; the GLM window
-then follows it (5 minutes) unless `VLBA_GLM_WINDOW_MIN` is set. Options:
+then follows it (5 minutes) unless `VLBA_GLM_WINDOW_MIN` is set, and above 30 minutes so
+does the age at which the page calls itself outdated (`VLBA_PAGE_STALE_MIN`). Options:
 `--skip-radar`, `--skip-glm`, `--sites 'slug|Name|lat|lon[|tz];…'`.
 
 ## Tests
@@ -334,9 +335,9 @@ Apache serves everything in the output directory, so the cache directory, `VLBA_
 `WEATHER_LOCK_FILE` and `WEATHER_LOG` must lie outside it (the installers refuse otherwise,
 and so does the generator for all but the log). A new `/etc/vlbaweather.env` from the cron
 installer is 0640 root:<run user's group>; an existing one keeps its mode. The cron wrapper
-reads `/etc/vlbaweather.env`, then `~apache/vlbaweather.env`, and skips, with a log line,
-an env file not owned by root or the run user, or writable by group or others (the file,
-what it links to, or their directories); one that exists but cannot be read stops the run
+reads `/etc/vlbaweather.env`, then `~apache/vlbaweather.env`; an env file that others can
+change (not owned by root or the run user, or writable by group or others: the file, what it
+links to, or their directories), like one that exists but cannot be read, stops the run
 (exit 2).
 
 Exit status: 0 even when every source is down, and when the previous run still holds the

@@ -232,6 +232,16 @@ def _fmt_min(seconds: float) -> str:
     return util.fmt_age(seconds)
 
 
+def _fmt_left(seconds: float) -> str:
+    """The rest of a hold: "9 min left", "less than 1 min left"."""
+    return "%s left" % (_fmt_min(seconds) if seconds >= 60 else "less than 1 min")
+
+
+def _fmt_ago(seconds: float) -> str:
+    """"9 min ago", "just now"."""
+    return "%s ago" % _fmt_min(seconds) if seconds >= 60 else _fmt_min(seconds)
+
+
 def _ago(minutes: Optional[float], fmt: str) -> str:
     """How old a report is, for a detail: ``fmt`` ("... %s ago") filled in, " just now" under
     a minute (or up to 10 min ahead of this host's clock, the margin the station checks allow
@@ -260,6 +270,7 @@ def check_warning(cfg, entry: dict, now: datetime) -> Tuple[dict, List[str], Lis
     lead = timedelta(seconds=max(0, int(cfg.veto_onset_lead_s)))
     active: List[str] = []
     scheduled: List[str] = []
+    begun = 0
     for a in at:
         event = str(a.get("event") or "").strip()
         if event.lower() not in names:
@@ -269,19 +280,25 @@ def check_warning(cfg, entry: dict, now: datetime) -> Tuple[dict, List[str], Lis
         office = str(a.get("sender") or "").strip()
         until = ("until further notice" if a.get("open_ended") else
                  "until %s" % util.fmt_local(end, tz, "%a %H:%M %Z") if end else "with no end time given")
-        text = "NWS %s in effect for the site %s%s" % (
-            event, until, " (%s)" % office if office else "")
+        ahead = onset is not None and onset > now           # counted from the lead time on
+        text = "NWS %s %s %s%s" % (
+            event, "for the site from %s" % util.fmt_local(onset, tz, "%a %H:%M %Z") if ahead
+            else "in effect for the site", until, " (%s)" % office if office else "")
         if onset is not None and onset - lead > now:
             scheduled.append("NWS %s scheduled from %s%s" % (
                 event, util.fmt_local(onset, tz, "%a %H:%M %Z"), " (%s)" % office if office else ""))
             continue
         active.append(text)
+        begun += not ahead
     if active:
-        return (_check("warning", BAD_STATE, value="%d in effect" % len(active), limit=limit,
+        value = ", ".join("%d %s" % (n, what) for n, what in (
+            (begun, "in effect"), (len(active) - begun, "about to begin")) if n)
+        return (_check("warning", BAD_STATE, value=value, limit=limit,
                        detail="; ".join(active)), active, scheduled)
     if feed is not None and not feed.get("ok"):
-        return (_check("warning", UNKNOWN, limit=limit, detail="NWS alert feed unavailable: %s"
-                       % (feed.get("error") or "no data")), [], scheduled)
+        why = ("the site's alerts are unknown: %s" % feed["unknown"] if feed.get("unknown") else
+               "NWS alert feed unavailable: %s" % (feed.get("error") or "no data"))
+        return _check("warning", UNKNOWN, limit=limit, detail=why), [], scheduled
     meta = entry.get("meta")
     if _is_dict(meta) and not meta.get("ok") and not meta.get("not_provided"):
         # without the site's forecast / county / fire zones a zone-based warning (most
@@ -452,20 +469,22 @@ def check_radar(cfg, entry: dict, st: dict, now: datetime) -> Tuple[dict, List[s
         (frame_key is None and last_count is not None and now_ts - last_count <= float(cfg.radar_stale_s))
     confirmed = usable and rc.get("in_ring") and trusted and streak >= int(cfg.radar_trigger_after)
     if confirmed_now or confirmed or (usable and rc.get("in_ring") and held):
-        detail = "%s: echo within %g km on %d consecutive frames (%s)%s" % (
-            src, cfg.radar_km, streak, where or "no distance", "; " + frame_txt if frame_txt else "")
+        # (one frame: VLBA_RADAR_TRIGGER_AFTER=1, or a new echo while the last one's hold runs)
+        detail = "%s: echo within %g km %s (%s)%s" % (
+            src, cfg.radar_km, "on %d consecutive frames" % streak if streak > 1 else "in one frame",
+            where or "no distance", "; " + frame_txt if frame_txt else "")
         reasons.append("possible rain or snow on radar within %g km%s" % (
             cfg.radar_km, " (%s)" % where if where else ""))
         return _check("radar", BAD_STATE, value="echo in the ring", limit=limit, detail=detail, stale=stale), reasons
     if held:
         left = hold_s - (now_ts - last)
-        detail = "%s: no echo in the ring now; held %s after the last confirmed echo (%s left)" % (
-            src, _fmt_min(hold_s), _fmt_min(left))
+        detail = "%s: no echo in the ring now; held %s after the last confirmed echo (%s)" % (
+            src, _fmt_min(hold_s), _fmt_left(left))
         if not usable:
-            detail = "%s: no usable frame now; held %s after the last confirmed echo (%s left)" % (
-                src, _fmt_min(hold_s), _fmt_min(left))
-        reasons.append("possible rain or snow on radar within %g km in the last %s (hold, %s left)" % (
-            cfg.radar_km, _fmt_min(hold_s), _fmt_min(left)))
+            detail = "%s: no usable frame now; held %s after the last confirmed echo (%s)" % (
+                src, _fmt_min(hold_s), _fmt_left(left))
+        reasons.append("possible rain or snow on radar within %g km in the last %s (hold, %s)" % (
+            cfg.radar_km, _fmt_min(hold_s), _fmt_left(left)))
         return _check("radar", BAD_STATE, value="recent echo", limit=limit, detail=detail, stale=stale), reasons
     if not usable:
         why = rc.get("error") or (
@@ -547,12 +566,12 @@ def check_radar(cfg, entry: dict, st: dict, now: datetime) -> Tuple[dict, List[s
     return _check("radar", OK, value="clear", limit=limit, detail=detail, stale=stale), []
 
 
-def _glm_examined(g: dict, now: datetime) -> str:
-    """The minutes a lightning view speaks for, to follow "no flash within 50 km": " in the
-    last 31 min", or, when the span examined ends more than a minute before the run (the
-    newest granules were not published yet), that span: ", 14:02 to 14:29 UTC examined".
-    The run's time is the GLM fetch's (``window_end``), not ``now``: the antennas are
-    evaluated one after the other, minutes after the fetch, and must read alike."""
+def glm_span(g: dict, now: datetime) -> Optional[Tuple[str, str]]:
+    """The span a lightning view examined, ("14:02", "14:29") in UTC, when it ends more than a
+    minute before the run (the newest granules were not published yet); None when the view
+    speaks for the last ``window_min`` minutes. The run's time is the GLM fetch's
+    (``window_end``), not ``now``: the antennas are evaluated one after the other, minutes
+    after the fetch, and must read alike."""
     t0, t1 = g.get("span_start"), g.get("span_end")
     ref = g.get("window_end")
     ref = ref if isinstance(ref, datetime) and ref.tzinfo is not None else now
@@ -561,9 +580,15 @@ def _glm_examined(g: dict, now: datetime) -> str:
             minutes = _num(g.get("window_min"))
             t0 = now - timedelta(minutes=minutes) if minutes is not None and 0 < minutes < 1440 else None
         if t0 is not None and t0 < t1:
-            return ", %s to %s UTC examined" % (t0.astimezone(timezone.utc).strftime("%H:%M"),
-                                                t1.astimezone(timezone.utc).strftime("%H:%M"))
-    return " in the last %s min" % _num_txt(g.get("window_min"))
+            return (t0.astimezone(timezone.utc).strftime("%H:%M"), t1.astimezone(timezone.utc).strftime("%H:%M"))
+    return None
+
+
+def glm_examined(g: dict, now: datetime) -> str:
+    """The minutes a lightning view speaks for, to follow "no flash within 50 km": " in the
+    last 31 min", or the span examined (``glm_span``): ", 14:02 to 14:29 UTC examined"."""
+    span = glm_span(g, now)
+    return ", %s to %s UTC examined" % span if span else " in the last %s min" % _num_txt(g.get("window_min"))
 
 
 def check_glm(cfg, entry: dict, st: dict, now: datetime) -> Tuple[dict, List[str]]:
@@ -611,7 +636,7 @@ def check_glm(cfg, entry: dict, st: dict, now: datetime) -> Tuple[dict, List[str
             where = "nearest %s km %s" % (_num_txt(near), bearing or "")
         if hit:
             detail = "%d flash(es) within %g km%s%s" % (
-                int(count), cfg.glm_km, _glm_examined(g, now), "; " + where if where else "")
+                int(count), cfg.glm_km, glm_examined(g, now), "; " + where if where else "")
             reasons.append("lightning within %g km%s" % (cfg.glm_km, " (%s)" % where.strip() if where else ""))
         else:
             # what this run's window says: flashes past the hold, nothing (when the window does
@@ -622,20 +647,20 @@ def check_glm(cfg, entry: dict, st: dict, now: datetime) -> Tuple[dict, List[str
                 opening = "%d flash(es) within %g km, the newest %s ago: past the %s hold; " % (
                     past_hold[0], cfg.glm_km, _fmt_min(past_hold[1]), _fmt_min(hold_s))
             elif not window_s or ago >= window_s:
-                opening = "no flash within %g km%s; " % (cfg.glm_km, _glm_examined(g, now))
+                opening = "no flash within %g km%s; " % (cfg.glm_km, glm_examined(g, now))
             else:
                 opening = ""
-            detail = "%sheld %s after the last one (%s ago%s)" % (
-                opening, _fmt_min(hold_s), _fmt_min(ago), "; " + where if where else "")
-            reasons.append("lightning within %g km %s ago (hold, %s left)" % (
-                cfg.glm_km, _fmt_min(ago), _fmt_min(hold_s - ago)))
+            detail = "%sheld %s after the last one (%s%s)" % (
+                opening, _fmt_min(hold_s), _fmt_ago(ago), "; " + where if where else "")
+            reasons.append("lightning within %g km %s (hold, %s)" % (
+                cfg.glm_km, _fmt_ago(ago), _fmt_left(hold_s - ago)))
         return _check("glm", BAD_STATE, value="%d flash(es)" % int(count) if hit else "recent",
                       limit=limit, detail=detail, stale=False), reasons
     if not available:
         why = g.get("error") or "no GLM data this run"
         return _check("glm", UNKNOWN, limit=limit, detail=str(why)), []
     near = g.get("nearest_km")
-    detail = "no flash within %g km%s" % (cfg.glm_km, _glm_examined(g, now))
+    detail = "no flash within %g km%s" % (cfg.glm_km, glm_examined(g, now))
     if past_hold:
         detail = "%d flash(es) within %g km, the newest %s ago: past the %s hold" % (
             past_hold[0], cfg.glm_km, _fmt_min(past_hold[1]), _fmt_min(hold_s))
@@ -938,7 +963,7 @@ def _winter_check(this_h: dict, next_h: Optional[dict], stale: bool, missing: Li
         return _check("forecast_winter", UNKNOWN, limit="snow or ice > 0", stale=stale,
                       detail="; ".join(gaps) + " (NWS gridpoint)"), []
     return _check("forecast_winter", OK, value="none", limit="snow or ice > 0",
-                  detail="no snow or ice in the forecast for this hour%s%s" % (
+                  detail="no snow or ice amount, and none likely, in the forecast for this hour%s%s" % (
                       " or next" if next_h is not None else "",
                       " (no %s in this NWS office's product)" % " or ".join(skipped) if skipped else ""),
                   stale=stale), []
@@ -1306,11 +1331,11 @@ def evaluate(cfg, entry: dict, st: dict, now: Optional[datetime] = None) -> dict
 
     Returns ``{"status": GOOD|BAD|NO DATA, "incomplete": bool, "reasons": [str] (in
     REASON_ORDER), "missing": [str], "checks": [check dicts in CHECK_LABELS order],
-    "scheduled": [str], "watch": [str] (short notes of the checks in "watch"), "evaluated":
-    dt}``. A check dict: ``{"key", "label", "state", "value", "limit", "detail", "stale",
-    "reasons", ["note"]}`` with ``state`` one of bad, watch, ok, unknown, off, scheduled, not
-    provided. Never raises: a check that blows up on a surprise in its inputs is reported
-    as unknown."""
+    "scheduled": [str], "watch": [str] (the checks' short notes: an echo that is not, or could
+    not be, confirmed), "evaluated": dt}``. A check dict: ``{"key", "label", "state", "value",
+    "limit", "detail", "stale", "reasons", ["note"]}`` with ``state`` one of bad, watch, ok,
+    unknown, off, scheduled, not provided. Never raises: a check that blows up on a surprise
+    in its inputs is reported as unknown."""
     now = now or util.utcnow()
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
@@ -1334,10 +1359,24 @@ def evaluate(cfg, entry: dict, st: dict, now: Optional[datetime] = None) -> dict
     # the newest shows an echo in the ring) go through the same count first: each frame counts
     # once, so a run confirms an echo on consecutive frames by itself
     rc = entry.get("radar_check")
-    for older in (rc.get("earlier") or []) if _is_dict(rc) and not rc.get("off") else []:
-        if _is_dict(older):
-            guarded("radar (earlier frame)", check_radar, cfg, {"radar_check": older}, st, now)
-    res = guarded("radar", check_radar, cfg, entry, st, now)
+    earlier = rc.get("earlier") if _is_dict(rc) and not rc.get("off") else None
+    earlier = [c for c in earlier if _is_dict(c)] if isinstance(earlier, (list, tuple)) else []
+
+    def radar(count: dict):
+        for older in earlier:
+            guarded("radar (earlier frame)", check_radar, cfg, {"radar_check": older}, count, now)
+        return guarded("radar", check_radar, cfg, entry, count, now)
+
+    res = radar(st)
+    if res is not None and res[0]["state"] == WATCH and earlier and st.get("radar_streak"):
+        # a run minutes ago had counted the newest frame without the ones before it (it could not
+        # fetch them), so they were passed over as older than the frame counted last: this run's
+        # frames, counted by themselves. (No streak: the frame counted last was clear.)
+        own = dict(st, radar_streak=0, radar_last_frame_ts=None, radar_last_digest=None)
+        again = radar(own)
+        if again is not None and again[0]["state"] == BAD_STATE:
+            res = again
+            st.update(own)
     if res is None:
         checks["radar"] = _check("radar", UNKNOWN, detail="check failed (see the log)")
     else:
@@ -1382,7 +1421,7 @@ def evaluate(cfg, entry: dict, st: dict, now: Optional[datetime] = None) -> dict
         for c in checks.values():
             if c.get("state") in (OK, WATCH, SCHEDULED):
                 c.update(state=UNKNOWN, detail=why, reasons=[])
-                c.pop("note", None)
+            c.pop("note", None)
         scheduled = []      # "scheduled from ..." was judged by the wrong clock: not shown
 
     reasons = [r for k in REASON_ORDER for r in (checks.get(k, {}).get("reasons") or [])]
@@ -1393,7 +1432,7 @@ def evaluate(cfg, entry: dict, st: dict, now: Optional[datetime] = None) -> dict
     # BAD on any bad check; GOOD only when at least one check could answer; a run in which
     # every enabled check lacked data has no verdict (never a green "GOOD?" on nothing)
     status = BAD if bad else (GOOD if answered else NO_DATA)
-    watch = [str(c["note"]) for c in ordered if c["state"] == WATCH and c.get("note")]
+    watch = [str(c["note"]) for c in ordered if c.get("note")]
     out = {"status": status, "incomplete": bool(missing), "reasons": reasons, "missing": missing,
            "checks": ordered, "scheduled": scheduled, "watch": watch, "evaluated": now}
     log.info("%s: %s%s%s", entry.get("slug"), status,

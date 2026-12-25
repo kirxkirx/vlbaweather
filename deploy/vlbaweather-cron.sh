@@ -23,10 +23,11 @@
 #      An empty value is ignored: it does not clear an earlier file's value. The wrapper's
 #      own variables are lower-case, so no KEY in a file can change them.
 #      local-weather-awareness's /etc/local-weather-awareness.env is NOT read: the two
-#      services are configured apart. A file that is missing is skipped silently; one
-#      that exists but cannot be read stops the run (exit 2, logged); one that is not
-#      owned by root or the run user, or that it or its directory is writable by group or
-#      others, is skipped with a logged line (its writers could set LD_PRELOAD or PATH);
+#      services are configured apart. A file that is missing is skipped silently. One that
+#      exists but cannot be read, or that others can change (it or its directory not owned
+#      by root or the run user, or writable by group or others: they could set LD_PRELOAD or
+#      PATH), stops the run (exit 2, logged): without its settings the page would be another
+#      one;
 #   3. runs   timeout 600 nice -n 10 python3 make_vlba_page.py   with umask 022 (the
 #      output must be readable by Apache); without timeout(1) or nice(1) it runs without;
 #   4. logs the generator's output (stdout and stderr) to syslog with "logger -t vlbaweather"
@@ -134,9 +135,12 @@ load_env_file() {  # load_env_file FILE
         return 0
     fi
     if ! env_file_trusted "$1"; then
-        # whoever else can write it could set LD_PRELOAD, PATH or WEATHER_PYTHON for this run
-        note "skipped the env file $1: it, its target or its directory is not owned by root or" \
-             "uid $me, or is writable by group or others"
+        # whoever else can write it could set LD_PRELOAD, PATH or WEATHER_PYTHON for this run,
+        # and a run without its settings is as wrong as above
+        note "refused the env file $1: it, its target or its directory is not owned by root or" \
+             "uid $me, or is writable by group or others; not running the generator without its" \
+             "settings. Fix the owner or the mode (chmod go-w)"
+        env_error=1
         return 0
     fi
     while IFS= read -r line || [ -n "$line" ]; do
@@ -180,11 +184,11 @@ done
 set +f
 
 # ---- 4. where the output goes -------------------------------------------------------------
-expand_tilde() {  # expand_tilde PATH: a leading ~ or ~/ becomes $HOME (as config.py does)
+expand_tilde() {  # expand_tilde PATH: a leading ~ or ~<this user> becomes $HOME (as config.py does)
     # shellcheck disable=SC2088  # the quoted ~ is the literal text being matched
     case $1 in
-        "~") printf '%s\n' "${HOME:-}" ;;
-        "~/"*) printf '%s/%s\n' "${HOME:-}" "${1#"~/"}" ;;
+        "~" | "~$(id -un)") printf '%s\n' "${HOME:-}" ;;
+        "~/"* | "~$(id -un)/"*) printf '%s/%s\n' "${HOME:-}" "${1#*/}" ;;
         *) printf '%s\n' "$1" ;;
     esac
 }
@@ -232,7 +236,7 @@ done <<EOF_NOTES
 $notes
 EOF_NOTES
 if [ -n "$env_error" ]; then
-    [ "$mode" = syslog ] && say "cannot read an env file; see syslog (tag vlbaweather)" >&2
+    [ "$mode" = syslog ] && say "an env file cannot be read or trusted; see syslog (tag vlbaweather)" >&2
     exit 2
 fi
 

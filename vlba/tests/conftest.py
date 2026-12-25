@@ -47,12 +47,14 @@ def _no_network_connect(monkeypatch):
     """``weather.http`` opens its requests with its own opener, not ``urlopen``: block every
     connection ``http.client`` makes as well (https too, and a redirect followed inside an
     opener), except to 127.0.0.1, where tests serve replies from a thread of their own (the
-    HTTP server of run_local.sh, the trickling servers of test_fix_transport.py)."""
+    HTTP server of run_local.sh, the trickling servers of test_fix_transport.py), which a
+    proxy set on this machine must not be asked for."""
     def _connect(self):
         if getattr(self, "host", None) != "127.0.0.1":
             raise AssertionError("network access attempted in a test: %r" % (getattr(self, "host", None),))
         return _REAL_CONNECT(self)
     monkeypatch.setattr(_httpclient.HTTPConnection, "connect", _connect)
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
 
 
 @pytest.fixture
@@ -77,6 +79,15 @@ def cfg(tmp_path, monkeypatch):
 @pytest.fixture
 def cache(cfg):
     return _http.Cache(cfg.cache_dir)
+
+
+@pytest.fixture(autouse=True)
+def _umask():
+    """Files as the umask 022 makes them: under 002, common for ordinary accounts, the cron
+    wrapper rightly passes over the env files of the tests, which the group could change."""
+    old = os.umask(0o022)
+    yield
+    os.umask(old)
 
 
 @pytest.fixture(autouse=True)

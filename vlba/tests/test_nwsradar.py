@@ -6,9 +6,10 @@ from __future__ import annotations
 import io
 from datetime import datetime, timezone
 
+import pytest
 from PIL import Image
 
-from weather import geo, http
+from weather import geo, http, util
 from vlba import nwsradar as nr, radarcheck
 
 UTC = timezone.utc
@@ -197,7 +198,9 @@ def test_stale_copy_only_for_the_same_map(cfg, cache, fake_http):
     fake_http.routes = []
     fake_http.fail("GetMap")
     fake_http.fail("GetCapabilities")
-    assert nr.fetch(cfg, cache, MK, frame)["stale"]
+    res = nr.fetch(cfg, cache, MK, frame)
+    # its age is that of its echoes (the picture's own time), not the time since the download
+    assert res["stale"] and res["age_s"] == pytest.approx((util.utcnow() - res["ts"]).total_seconds(), abs=60)
     other = geo.MapFrame(MK["lat"] + 0.2, MK["lon"], cfg.map_km, cfg.map_px, cfg.tile_zoom)
     res = nr.fetch(cfg, cache, MK, other)
     assert not res["ok"] and res["index"] is None

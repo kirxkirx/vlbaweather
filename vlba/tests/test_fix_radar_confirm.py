@@ -13,6 +13,7 @@ import pytest
 from weather import geo, http, util
 import make_vlba_page as mvp                     # noqa: E402  (conftest put vlbaweather on sys.path)
 from vlba import decision as d
+from vlba import page
 from vlba.config import VlbaConfig
 from vlba.tests.conftest import MK, PT
 from vlba.tests.test_main import (ECHO, MOVED, _archive_name, _mrms_result, _quiet_glm, _radar_state,
@@ -172,6 +173,14 @@ def test_the_confirm_key_in_check_radar(cfg):
     assert c["state"] == "unknown" and v["status"] == d.GOOD and v["incomplete"] and not v["reasons"]
     assert c["detail"].startswith("MRMS: %s (the frame before it could not be fetched); nearest echo 12.3 km"
                                   % NO_EARLIER)
+    # the page says so beside the verdict: "GOOD?" with an echo near the antenna is worth a look
+    note = "echo on radar within 30 km that could not be confirmed (nearest 12.3 km)"
+    assert v["watch"] == [note]
+    assert page._short_reasons(v) == "%s; inputs missing: Rain or snow on radar" % note
+    # (not while the clock is off: then nothing but a BAD stands)
+    off = _entry(radar_check=_radar(True, confirm="unavailable"), clock={"ok": False, "skew_s": 7200.0})
+    v = d.evaluate(cfg, off, {}, NOW)
+    assert v["watch"] == [] and _radar_check(v)["state"] == "unknown"
     for extra in ({"confirm": "examined"}, {}):
         v = d.evaluate(cfg, _entry(radar_check=_radar(True, **extra)), {}, NOW)
         assert _radar_check(v)["state"] == "watch" and not v["incomplete"]

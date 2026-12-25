@@ -30,8 +30,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
+from weather import http, util
 from weather import page as wp
-from weather import util
 
 from . import decision
 from .sites import site_code, site_elevation_m
@@ -132,8 +132,8 @@ NWSRADAR_CREDIT_HTML = (
     'Radar outside the contiguous US: NWS radar composites (MRMS-based) from '
     '<a href="https://radar.weather.gov/" rel="noopener">radar.weather.gov</a> '
     '(opengeo.ncep.noaa.gov)')
-# where make_vlba_page reads a station's METAR when NWS serves it late (cfg.metar_url), as
-# the precipitation step names it in a site entry (obs_raw["report_source"])
+# where make_vlba_page reads a station's METAR when NWS serves it late, unless VLBA_METAR_URL
+# names a mirror (see metar_host)
 METAR_SOURCE = "aviationweather.gov"
 METAR_CREDIT_HTML = (
     'Station reports that NWS serves late: METARs from the NOAA/NWS Aviation Weather Center '
@@ -158,7 +158,10 @@ def cuts_text(cfg) -> str:
     checks = []
     names = [n[:-len(" Warning")] if n.endswith(" Warning") else n for n in cfg.veto_event_names]
     if names:
-        checks.append("an NWS warning in effect over the site (%s)" % ", ".join(n.lower() for n in names))
+        lead = int(cfg.veto_onset_lead_s)
+        checks.append("an NWS warning in effect over the site%s (%s)" % (
+            ", or due to begin within %s" % util.fmt_age(lead) if lead >= 60 else "",
+            ", ".join(n.lower() for n in names)))
     runs = int(cfg.radar_trigger_after)
     if cfg.check_enabled("radar"):
         checks.append("rain or snow on radar (an echo of %g dBZ or more within %g km %s, held %s%s)" % (
@@ -177,7 +180,7 @@ def cuts_text(cfg) -> str:
         ("thunder probability", "forecast_thunder", cfg.nws_thunder_max),
         ("cloud cover", "forecast_cloud", cfg.nws_cloud_max)) if cfg.check_enabled(key)]
     if cfg.check_enabled("forecast_winter"):
-        fc.append("any snow or ice")
+        fc.append("a snow or ice amount, or snow or ice likely")
     if fc:
         checks.append("the NWS forecast for this hour or next (%s)" % ", ".join(fc))
     obs = (["precipitation"] if cfg.check_enabled("obs_precip") else []) + (
@@ -186,7 +189,7 @@ def cuts_text(cfg) -> str:
         checks.append("the report (%s) of the nearest NWS station within %g km and %g m of elevation of the "
                       "antenna that has a recent report, one that reports weather where there is one%s"
                       % (", ".join(obs), cfg.obs_max_km, cfg.obs_max_delev_m,
-                         " (for precipitation its METAR from aviationweather.gov when NWS has no recent one)"
+                         " (for precipitation its METAR from %s when NWS has no recent one)" % metar_host(cfg)
                          if _metars_on(cfg) else ""))
     if cfg.check_enabled("wind"):
         checks.append("wind or gusts of %g mph or more (observed, or forecast for this hour or next)" % cfg.wind_mph)
@@ -311,25 +314,32 @@ def _counts(sites: List[dict]) -> Dict[str, int]:
     return n
 
 
+def metar_host(cfg) -> str:
+    """The host of ``cfg.metar_url``, the only part of it that public text names: the site
+    entries (``obs_raw["report_source"]``, ``obs_station["weather_why"]``) carry it too."""
+    return http._host(getattr(cfg, "metar_url", "") or "") or METAR_SOURCE
+
+
 def _metars_on(cfg) -> bool:
     """Whether a run may read METARs from aviationweather.gov: the precipitation check is
     on and VLBA_METAR_URL is not "none"."""
     return bool(cfg.check_enabled("obs_precip") and getattr(cfg, "metar_url", ""))
 
 
-def _metar_use(sites: List[dict]) -> Dict[str, List[dict]]:
-    """What the precipitation step recorded about aviationweather.gov in the site entries:
+def _metar_use(cfg, sites: List[dict]) -> Dict[str, List[dict]]:
+    """What the precipitation step recorded about the METAR server in the site entries:
     ``used`` (the check reads a METAR from there: ``obs_raw["report_source"]``) and
     ``failed`` (no report answered the check and the request there failed:
     ``obs_station["weather_why"]`` names it). A request that failed while an NWS report
     still answered leaves no trace in the entry, and none here."""
     out: Dict[str, List[dict]] = {"used": [], "failed": []}
+    host = metar_host(cfg)
     for s in sites:
         raw = s.get("obs_raw") if _is_dict(s.get("obs_raw")) else {}
         st = s.get("obs_station") if _is_dict(s.get("obs_station")) else {}
-        if raw.get("report_source") == METAR_SOURCE:
+        if raw.get("report_source") == host:
             out["used"].append(s)
-        elif (METAR_SOURCE + ": ") in str(st.get("weather_why") or ""):
+        elif (host + ": ") in str(st.get("weather_why") or ""):
             out["failed"].append(s)
     return out
 
@@ -576,21 +586,23 @@ def _glm_html(cfg, s: dict, tz: str, run: dict) -> str:
     count = int(wp._num(g.get("count_window")) or 0)
     near = wp._num(g.get("nearest_km"), 1)
     sats = ", ".join(str(x) for x in (g.get("sats") or []))
-    window = wp._num(g.get("window_min")) or wp._num(cfg.glm_window_min)
+    # the minutes examined, in the check's words: the newest may not have been published yet
+    examined = decision.glm_examined(g if wp._num(g.get("window_min")) else dict(g, window_min=cfg.glm_window_min),
+                                     wp._generated(run))
     # the check row's number format ("912 km", "23.2 km")
     nearest = "none seen" if near is None else "%s km %s" % (
         decision._num_txt(g.get("nearest_km")), _e(g.get("nearest_bearing") or ""))
     t = g.get("nearest_t")
     when = ("at " + util.fmt_local(t, tz, "%H:%M:%S %Z")) if isinstance(t, datetime) else ""
     by_sat = g.get("count_by_sat") if _is_dict(g.get("count_by_sat")) else {}
-    count_sub = "flashes in the last %s min" % window
+    count_sub = "flashes" + examined
     if len(by_sat) > 1 and any(int(wp._num(v) or 0) for v in by_sat.values()):     # _num gives text
         # both satellites see most flashes: each counted once, the detections listed
         count_sub += " (detected by %s; one flash seen by both counts once)" % ", ".join(
             "%s %d" % (k, int(wp._num(v) or 0)) for k, v in sorted(by_sat.items()))
     tiles = [
         wp._tile("Within %g km" % cfg.glm_km, "%d" % count, _e(count_sub)),
-        wp._tile("Nearest flash", nearest, _e(when or "in the last %s min" % window), txt=True),
+        wp._tile("Nearest flash", nearest, _e(when or examined.lstrip(", ")), txt=True),
         wp._tile("Satellites", _e(sats or "—"),
                  _e("partial: %s" % (g.get("error") or "a satellite's data is missing")) if g.get("partial") else "",
                  txt=True),
@@ -718,7 +730,7 @@ def _metar_pills(cfg, sites: List[dict]) -> List[str]:
     if not _metars_on(cfg):
         dot, txt = " off", "off"
     else:
-        use = _metar_use(sites)
+        use = _metar_use(cfg, sites)
         bits = []
         for key, word in (("failed", "unavailable for"), ("used", "used for")):
             n = len(use[key])
@@ -727,7 +739,8 @@ def _metar_pills(cfg, sites: List[dict]) -> List[str]:
         # amber: a site needed one and none could be had (its precipitation check reads "no data")
         dot = " warnc" if use["failed"] else ("" if use["used"] else " off")
         txt = "; ".join(bits) or "not needed this run"
-    return ['<span class="pill"><span class="dot%s"></span>METARs (%s): %s</span>' % (dot, METAR_SOURCE, _e(txt))]
+    return ['<span class="pill"><span class="dot%s"></span>METARs (%s): %s</span>'
+            % (dot, _e(metar_host(cfg)), _e(txt))]
 
 
 def _coverage_pills(cfg, run: dict, sites: List[dict]) -> List[str]:
@@ -961,12 +974,12 @@ def status_doc(cfg, run: dict) -> dict:
     probs = [p for p in probs if not any(p.startswith("%s observation: " % slug) for slug in shown_only)]
     # the METARs from aviationweather.gov: where one decided, and where none could be had
     # although no NWS report answered the precipitation check
-    use = _metar_use(entries)
+    use = _metar_use(cfg, entries)
     doc["metars"] = None if not _metars_on(cfg) else {
-        "source": METAR_SOURCE, "used": [wp._site_ident(s)[0] for s in use["used"]],
+        "source": metar_host(cfg), "used": [wp._site_ident(s)[0] for s in use["used"]],
         "unavailable": [wp._site_ident(s)[0] for s in use["failed"]]}
     for s in use["failed"] if doc["metars"] is not None else []:
-        probs.append("%s METARs (%s): unavailable" % (wp._site_ident(s)[0], METAR_SOURCE))
+        probs.append("%s METARs (%s): unavailable" % (wp._site_ident(s)[0], metar_host(cfg)))
     # the radar coverage: a domain that could not be read, a ring below the minimum
     cov = run.get("radar_coverage") if _is_dict(run.get("radar_coverage")) else {}
     doc["radar_coverage"] = None if not cfg.radar_coverage else {

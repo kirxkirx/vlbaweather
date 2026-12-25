@@ -5,7 +5,9 @@ observations dated in the future or holding infinities; unknown wind units; twil
 grazing days; the ISO 8601 spellings parse_iso reads."""
 from __future__ import annotations
 
+import io
 import time
+import urllib.error
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
@@ -14,9 +16,10 @@ import make_vlba_page as mvp                     # noqa: E402  (conftest put vlb
 from vlba import decision as d
 from vlba import glm
 from vlba.tests.conftest import PT
+from vlba.tests.fakehttp import FakeHttp
 from vlba.tests.test_main import (FUTURE, _glm_result, _mrms_result, add_routes, alert_feature,
                                   observation_doc, points_doc, stations_doc)
-from weather import alerts, geo, nws, sun, util
+from weather import alerts, geo, http, nws, sun, util
 
 UTC = timezone.utc
 NOW = datetime(2026, 10, 8, 16, 0, tzinfo=UTC)
@@ -213,10 +216,11 @@ def test_a_warning_that_cannot_be_confirmed_gone_does_not_hang_on_beyond_a_day(c
     cfg.alerts_max_stale = wc.MAX_ALERTS_STALE_S             # the longest reuse the settings allow
     doc = {"type": "FeatureCollection", "features": [_feature("w", "High Wind Warning")]}
     fake_http.fail("/alerts/active")
-    cache.put("alerts", doc, ts=time.time() - wc.MAX_ALERTS_STALE_S + 600)
+    key = "alerts/" + ",".join(cfg.alert_area_codes)
+    cache.put(key, doc, ts=time.time() - wc.MAX_ALERTS_STALE_S + 600)
     feed = alerts.fetch_active(cfg, cache)
     assert feed["ok"] and feed["stale"] and _events(feed["alerts"]) == ["High Wind Warning"]
-    cache.put("alerts", doc, ts=time.time() - wc.MAX_ALERTS_STALE_S - 600)
+    cache.put(key, doc, ts=time.time() - wc.MAX_ALERTS_STALE_S - 600)
     feed = alerts.fetch_active(cfg, cache)
     assert not feed["ok"] and feed["alerts"] == []
 
@@ -279,6 +283,63 @@ def test_run_far_malformed_alert_leaves_the_veto(cfg, fake_http, quiet_sky):
     pt = run["sites"][0]
     assert pt["verdict"]["status"] == "BAD"
     assert not any("classification failed" in e for e in run["errors"])
+
+
+@pytest.fixture
+def nws_answers(cfg, monkeypatch):
+    """The routes of a healthy run behind ``weather.http``'s real request loop and circuit
+    breaker (``fake_http`` replaces them): only its opener is a stand-in. ``nws_answers(url)``
+    may raise what the server answers instead of a body."""
+    routes = FakeHttp()
+    add_routes(routes, cfg)
+    answers = {}
+
+    class Opener:
+        def open(self, req, timeout=None):
+            for fragment, make in answers.items():
+                if fragment in req.full_url:
+                    raise make(req.full_url)
+            try:
+                body = routes.get_bytes(req.full_url, cfg)
+            except http.HttpError:
+                raise urllib.error.HTTPError(req.full_url, 404, "x", {}, io.BytesIO(b""))
+            reply = io.BytesIO(body)
+            reply.headers, reply.status, reply.url = {}, 200, req.full_url
+            return reply
+    monkeypatch.setattr(http, "_OPENER", Opener())
+    monkeypatch.setattr(http, "_sleep", lambda s: None)
+    return answers
+
+
+def _problem_503(problem):
+    body = b'{"type": "https://api.weather.gov/problems/%s", "status": 503}' % problem
+    return lambda url: urllib.error.HTTPError(
+        url, 503, "x", {"Retry-After": "300", "Content-Type": "application/problem+json"}, io.BytesIO(body))
+
+
+def test_run_an_expired_forecast_costs_its_own_site_only(cfg, nws_answers, quiet_sky):
+    """2026-12-24: NWS answered "Forecast Grid Expired" (503, Retry-After: 300) for the two
+    forecasts of Brewster and served everything else, but the run took it for a refusal and
+    asked NWS nothing more: eight of the twelve sites lacked inputs instead of Brewster alone."""
+    nws_answers["gridpoints/ABQ/50,60/forecast"] = _problem_503(b"ForecastGridExpired")
+    run = mvp.run_once(cfg)
+    pt, mk = run["sites"]
+    for key in ("forecast", "hourly"):
+        assert not pt[key]["ok"] and pt[key]["error"].endswith("the forecast grid has expired (HTTP 503)")
+        assert mk[key]["ok"] and not mk[key]["stale"]
+    # what the verdicts need was fetched for both, the site with the expired forecast included
+    for entry in (pt, mk):
+        assert entry["obs"]["ok"] and not entry["verdict"]["incomplete"], entry["slug"]
+    assert run["network"]["down_hosts"] == []
+    assert run["errors"] and all(e.startswith("pt ") for e in run["errors"]), run["errors"]
+
+
+def test_run_a_refusal_still_ends_the_requests_to_nws(cfg, nws_answers, quiet_sky):
+    nws_answers["gridpoints/ABQ/50,60/forecast"] = _problem_503(b"ServiceUnavailable")
+    run = mvp.run_once(cfg)
+    assert run["network"]["down_hosts"] == ["api.weather.gov"]
+    assert any(e.startswith("mk ") and "refused requests earlier in this run (HTTP 503)" in e
+               for e in run["errors"]), run["errors"]
 
 
 # ---- check_warning: skipped alerts, metadata without zones -----------------------------------
@@ -620,3 +681,150 @@ def test_parse_iso_reads_a_time_to_the_hour():
     """Read by fromisoformat on every Python, and kept: ISO 8601's reduced precision."""
     assert util.parse_iso("2026-11-12T10") == datetime(2026, 11, 12, 10, tzinfo=UTC)
     assert util.parse_iso("2026-11-12T03-07") == datetime(2026, 11, 12, 10, tzinfo=UTC)
+
+
+# ---- an outline that could not be had -----------------------------------------------------------
+def _outline_doc(zid, ring):
+    return {"id": ZONE_URL + zid, "geometry": _poly(ring) if ring else None, "properties": {"id": zid}}
+
+
+BOX_NEAR = [[-108.3, 34.7], [-108.0, 34.7], [-108.0, 34.9], [-108.3, 34.9], [-108.3, 34.7]]     # on the map
+
+
+@pytest.mark.parametrize("outlines, at, near, maybe", [
+    ({"NMZ221": BOX_NEAR, "NMZ229": BOX_FAR}, [], ["Blizzard Warning"], []),
+    ({"NMZ221": BOX_FAR, "NMZ229": BOX_FAR}, [], [], []),
+    ({}, [], [], ["Blizzard Warning"]),                                 # both requests failed
+    ({"NMZ229": BOX_FAR}, [], [], ["Blizzard Warning"]),                # one of them did
+    ({"NMZ221": None, "NMZ229": BOX_FAR}, [], [], ["Blizzard Warning"]),        # NWS has no outline for it
+    ({"NMZ221": BOX_NEAR}, [], ["Blizzard Warning"], ["Blizzard Warning"]),     # the renderer decides
+])
+def test_an_alert_without_its_outline_may_be_near(cfg, cache, fake_http, outlines, at, near, maybe):
+    """A warning for the neighbouring zone whose outline could not be fetched vanished: neither
+    at the site nor near it, so the page said "No NWS alerts at or near this site"."""
+    for zid, ring in outlines.items():
+        fake_http.add("/zones/forecast/" + zid, _outline_doc(zid, ring))
+    rec = alerts.normalize(_feature("z", "Blizzard Warning", zones=[ZONE_URL + "NMZ221", ZONE_URL + "NMZ229"]))
+    alerts.resolve_geometries(cfg, cache, [rec])
+    frame = geo.MapFrame(PT["lat"], PT["lon"], 160.0, 240, 8)
+    split = alerts.site_alerts([rec], PT, PT_META, frame)
+    assert (_events(split["at"]), _events(split["candidates"]), _events(split["maybe_near"])) == (at, near, maybe)
+    assert split["skipped"] == []
+
+
+@pytest.mark.parametrize("zid, maybe", [("NMC061", True), ("AZZ006", False), ("WAZ049", False), ("AMZ710", False),
+                                        ("QQZ001", True)])
+def test_only_a_zone_in_a_state_on_the_map_may_be_near(zid, maybe):
+    """The map around Pie Town ends 4 km before Arizona, and Washington State or the Caribbean
+    are far away; a code no table knows may be anywhere."""
+    rec = alerts.normalize(_feature("z", "Blizzard Warning", zones=[ZONE_URL + zid]))
+    frame = geo.MapFrame(PT["lat"], PT["lon"], 160.0, 240, 8)
+    split = alerts.site_alerts([rec], PT, PT_META, frame)
+    assert _events(split["maybe_near"]) == (["Blizzard Warning"] if maybe else []) and split["skipped"] == []
+
+
+def test_a_part_of_the_outline_does_not_rule_the_site_out(cfg, cache, fake_http):
+    """/points is down and only the outline of the site's own zone could not be fetched: the
+    rest was taken for the whole shape, and the site for not meant."""
+    fake_http.add("/zones/forecast/NMZ229", _outline_doc("NMZ229", BOX_FAR))
+    rec = alerts.normalize(_feature("z", "Winter Storm Warning", zones=[ZONE_URL + "NMZ226", ZONE_URL + "NMZ229"]))
+    alerts.resolve_geometries(cfg, cache, [rec])
+    assert rec["zones_missing"] == ["NMZ226"]
+    frame = geo.MapFrame(PT["lat"], PT["lon"], 160.0, 240, 8)
+    split = alerts.site_alerts([rec], PT, {"ok": False}, frame)
+    assert split["at"] == [] and split["skipped"] == ["Winter Storm Warning"] and split["maybe_near"] == []
+    split = alerts.site_alerts([rec], PT, PT_META, frame)               # its zones known: at the site
+    assert _events(split["at"]) == ["Winter Storm Warning"] and split["skipped"] == []
+
+
+@pytest.mark.parametrize("damage", [
+    lambda f: dict(f, properties=None), lambda f: "a text", lambda f: None,
+    lambda f: dict(f, properties=dict(f["properties"], status=None)),
+    lambda f: dict(f, properties=dict(f["properties"], status=["Actual"])),
+    lambda f: dict(f, properties=dict(f["properties"], messageType=None))],
+    ids=["no properties", "a text", "null", "no status", "a list as status", "no message type"])
+def test_an_alert_whose_status_cannot_be_read_is_no_test_message(cfg, cache, fake_http, damage):
+    """It was dropped like a test or a cancelled message, without a word on the page."""
+    f = _feature("t", "Tornado Warning", geometry=_poly(BOX_PT))
+    fake_http.add("/alerts/active", {"features": [damage(f)]})
+    feed = alerts.fetch_active(cfg, cache)
+    assert feed["ok"] and feed["count_unread"] == 1 and len(feed["alerts"]) == 1
+    split = alerts.site_alerts(feed["alerts"], PT, PT_META, None)
+    assert split["at"] == [] and split["skipped"] in (["Tornado Warning"], [None])
+
+
+def test_the_copy_of_the_feed_is_reused_for_the_same_areas_only(cfg, cache, fake_http):
+    """After a change of the sites the last good copy, asked for other states, said "no alerts"
+    of a state it does not cover."""
+    cfg.alert_areas = "NM,TX"
+    fake_http.add("/alerts/active?area=NM,TX", {"features": []})
+    assert alerts.fetch_active(cfg, cache)["ok"]
+    fake_http.routes = []
+    fake_http.fail("/alerts/active")
+    feed = alerts.fetch_active(cfg, cache)
+    assert feed["ok"] and feed["stale"]
+    cfg.alert_areas = "UT,WY"
+    assert not alerts.fetch_active(cfg, cache)["ok"]
+
+
+def test_an_alert_without_an_id_gets_one(cfg, cache, fake_http):
+    """The maps name what they drew by id: a shaded alert without one was on neither the list
+    nor the legend."""
+    f = _feature(None, "Wind Advisory", geometry=_poly(BOX_PT))
+    f["id"] = None
+    fake_http.add("/alerts/active", {"features": [_feature("x"), f, f]})
+    assert sorted(a["id"] for a in alerts.fetch_active(cfg, cache)["alerts"]) == ["feature-1", "feature-2", "x"]
+
+
+def test_a_damaged_station_list_on_disk_is_fetched_again(cfg, cache, fake_http):
+    """A feature whose properties are a text raised in every run before the list was asked for."""
+    key = "stations/%s" % nws._loc(PT)
+    cache.put(key, {"features": [{"properties": "x"}, {"properties": {"stationIdentifier": ["K"]}}],
+                    "observationStations": []})
+    fake_http.add("/stations", stations_doc("KPT1", 34.32, -108.10, 2300.0))
+    fake_http.add("/stations/KPT1/observations/latest", observation_doc("KPT1"))
+    fake_http.routes.reverse()
+    meta = dict(PT_META, stations_url="https://api.weather.gov/gridpoints/ABQ/50,60/stations")
+    assert nws.observation(cfg, cache, PT, meta)["ok"]
+
+
+@pytest.mark.parametrize("ua, bad", [("Socorro weather \u2013 https://site.net", "'\\u2013'"), ("Ji\u0159\u00ed", "'\u0159'"),
+                                     ("Jos\u00e9 (+https://site.net)", None)])
+def test_a_user_agent_no_header_can_carry_stops_the_run(cfg, ua, bad):
+    """Every request of every run failed before it was sent, as "invalid URL"."""
+    cfg.user_agent = ua
+    if bad is None:
+        cfg.validate()
+        return
+    with pytest.raises(ValueError, match="WEATHER_USER_AGENT: an HTTP header cannot carry"):
+        cfg.validate()
+
+
+@pytest.mark.parametrize("middle, near, maybe", [
+    (BOX_NEAR, ["Blizzard Warning"], []), (None, [], ["Blizzard Warning"])], ids=["all outlines", "one is missing"])
+def test_run_outlines_on_both_sides_do_not_hide_the_missing_one(cfg, fake_http, quiet_sky, middle, near, maybe):
+    """The box around the outlines that did arrive (one west of the map, one east of it) touches the
+    map, no pixel of them does: the alert was a candidate, drawn nowhere, and so gone from the page."""
+    west = [[-112.5, 34.2], [-112.0, 34.2], [-112.0, 34.4], [-112.5, 34.4], [-112.5, 34.2]]
+    east = [[-104.5, 34.2], [-104.0, 34.2], [-104.0, 34.4], [-104.5, 34.4], [-104.5, 34.2]]
+    for zid, ring in (("NMZ201", west), ("NMZ221", middle), ("NMZ229", east)):
+        if ring:
+            fake_http.add("/zones/forecast/" + zid, _outline_doc(zid, ring))
+    add_routes(fake_http, cfg, alerts={"type": "FeatureCollection", "features": [
+        alert_feature("bw", "Blizzard Warning", zones=[ZONE_URL + z for z in ("NMZ201", "NMZ221", "NMZ229")])]})
+    pt = mvp.run_once(cfg)["sites"][0]
+    assert (_events(pt["alerts_near"]), pt["alerts_maybe_near"], pt["alerts_skipped"]) == (near, maybe, [])
+
+
+def test_run_a_warning_that_may_be_near_is_named_and_decides_nothing(cfg, fake_http, quiet_sky):
+    """The outline of the next zone cannot be fetched: the page names the warning, and the
+    verdict, which asks what is AT the antenna, is as sure as before."""
+    fake_http.fail("/zones/")
+    add_routes(fake_http, cfg, alerts={"type": "FeatureCollection", "features": [
+        alert_feature("bw", "Blizzard Warning", zones=[ZONE_URL + "NMZ221"])]})
+    pt = mvp.run_once(cfg)["sites"][0]
+    c = {c["key"]: c for c in pt["verdict"]["checks"]}["warning"]
+    assert c["state"] == "ok" and pt["verdict"]["status"] == d.GOOD
+    assert pt["alerts_maybe_near"] == ["Blizzard Warning"] and pt["alerts_skipped"] == []
+    html = open(cfg.out_dir + "/index.html", encoding="utf-8").read()
+    assert "1 NWS alert has no outline to draw (Blizzard Warning): it may be near this site." in html

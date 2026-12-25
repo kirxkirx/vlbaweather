@@ -31,8 +31,8 @@ from . import sites as _sites
 log = logging.getLogger("vlba.config")
 
 # NWS products that make an antenna's weather BAD while one is in effect over the site.
-# ttustatus's three (Tornado / Dust Storm / High Wind Warning) plus the other damaging-wind
-# products (Extreme Wind, Hurricane, Typhoon, Tropical Storm Warning) and the snowstorm
+# ttustatus's two (Tornado / Dust Storm Warning) plus the damaging-wind products (High Wind,
+# Extreme Wind, Hurricane, Typhoon, Tropical Storm Warning) and the snowstorm
 # products (asked for: Blizzard, Winter Storm, Ice Storm, Snow Squall, Lake Effect Snow
 # Warning). Everything else NWS issues is shown, never part of the verdict.
 DEFAULT_VETO_EVENTS = (
@@ -312,7 +312,7 @@ class VlbaConfig(Config):
     nws_thunder_max: float = 15.0               # VLBA_NWS_THUNDER_MAX (negative = off)
     nws_winter: bool = True                     # VLBA_NWS_WINTER
     # NWS offices update their gridded forecast a few times a day (measured 2026-10-08: 2 to
-    # 6 h between updates), so ttustatus's 150 min would blank the forecast checks most of
+    # 6 h between updates): a limit of an hour or two would blank the forecast checks most of
     # the time; an update older than 12 h means the office or the feed has a problem.
     nws_stale_min: int = 720                    # VLBA_NWS_STALE_MIN
     gridpoint_ttl: int = 1500                   # VLBA_GRIDPOINT_TTL (every 30-min run re-fetches)
@@ -324,8 +324,9 @@ class VlbaConfig(Config):
     obs_max_km: float = 50.0                    # VLBA_OBS_MAX_KM
     obs_max_delev_m: float = 1000.0             # VLBA_OBS_MAX_DELEV_M
     # NWS's API serves some stations' METARs late (St. Croix's TISX about 40 min, 2026-11-10):
-    # when it has no report with weather of the last 90 min, the precipitation check reads
-    # the stations' METARs from aviationweather.gov's data API; "none" switches that off.
+    # when it has no report with weather of the last 90 min, or none of the nearest station's
+    # and no rain, the precipitation check reads the stations' METARs from
+    # aviationweather.gov's data API; "none" switches that off.
     metar_url: str = "https://aviationweather.gov/api/data/metar"   # VLBA_METAR_URL
     # The VLBA antennas stow in high wind; 45 mph asked for on 2026-10-08 (ttustatus has no
     # wind cut).

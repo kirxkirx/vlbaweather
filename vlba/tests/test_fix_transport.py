@@ -8,6 +8,8 @@ sub-second timeouts."""
 from __future__ import annotations
 
 import http.client as _hc
+import json
+import signal
 import socket
 import threading
 import time
@@ -306,6 +308,117 @@ def test_503_with_retry_after_is_a_refusal_and_without_it_is_retried(serve, monk
     assert len(s2.requests) == 1
 
 
+# What api.weather.gov answered for both forecasts of one grid square on 2026-12-24 (its ids
+# shortened), with Retry-After: 300, while the rest of the API worked.
+EXPIRED_GRID = (b'{"correlationId": "7d3c", "title": "Forecast Grid Expired", '
+                b'"type": "https://api.weather.gov/problems/ForecastGridExpired", "status": 503, '
+                b'"detail": "The requested forecast grid was issued 2026-12-24T06:31:43+00:00 and has expired.", '
+                b'"instance": "https://api.weather.gov/requests/7d3c"}')
+RETRY_AFTER = ("Retry-After", "300")
+PROBLEM_JSON = ("Content-Type", "application/problem+json")
+
+
+@pytest.mark.parametrize("headers", [[RETRY_AFTER, PROBLEM_JSON],
+                                     [RETRY_AFTER, ("content-type", "Application/Problem+JSON; charset=utf-8")]],
+                         ids=["as-sent", "other-spelling"])
+def test_an_expired_forecast_grid_costs_its_own_address_only(serve, monkeypatch, headers):
+    """NWS says that one forecast has expired with the status and the header of a refusal: the
+    address fails at once (a new forecast is not a matter of seconds), its host stays in use."""
+    slept = []
+    monkeypatch.setattr(http, "_sleep", slept.append)
+    expired, fine = _reply(503, headers, EXPIRED_GRID), _reply(200, [], b"{}")
+    s = serve(lambda srv, conn, req: (expired if b"/forecast" in req.split(b"\r\n")[0] else fine)(srv, conn, req))
+    http.begin_run(_cfg(run_budget_s=60))
+    for path in ("/gridpoints/OTX/73,125/forecast", "/gridpoints/OTX/73,125/forecast/hourly"):
+        with pytest.raises(http.HttpError) as ei:
+            http.get_bytes(s.url(path), _cfg(http_retries=2))
+        assert str(ei.value) == "127.0.0.1%s: the forecast grid has expired (HTTP 503)" % path
+        assert ei.value.status == 503
+    assert len(s.requests) == 2 and slept == []
+    assert http.get_bytes(s.url("/gridpoints/OTX/73,125"), _cfg()) == b"{}"
+    assert http.run_status()["down_hosts"] == []
+
+
+def _problem(**changes):
+    doc = dict(json.loads(EXPIRED_GRID.decode("ascii")), **changes)
+    return json.dumps(doc).encode("ascii")
+
+
+@pytest.mark.parametrize("status,headers,body", [
+    pytest.param(503, [PROBLEM_JSON], _problem(type="https://api.weather.gov/problems/ServiceUnavailable"),
+                 id="another-problem"),
+    pytest.param(503, [PROBLEM_JSON], _problem(type=None), id="no-type"),
+    pytest.param(503, [PROBLEM_JSON], _problem(type=["https://api.weather.gov/problems/ForecastGridExpired"]),
+                 id="type-not-a-text"),
+    pytest.param(503, [PROBLEM_JSON], b'["https://api.weather.gov/problems/ForecastGridExpired"]', id="not-an-object"),
+    pytest.param(503, [PROBLEM_JSON], b"<html>busy</html>", id="not-json"),
+    pytest.param(503, [PROBLEM_JSON], b"\xff\xfe{}", id="not-utf-8"),
+    pytest.param(503, [PROBLEM_JSON], b"[" * 15000, id="nested-too-deep"),
+    pytest.param(503, [PROBLEM_JSON], b"", id="empty"),
+    pytest.param(503, [PROBLEM_JSON], _problem(detail="x" * 20000), id="too-long"),
+    pytest.param(503, [PROBLEM_JSON, ("Content-Length", "9999")], EXPIRED_GRID, id="cut-short"),
+    pytest.param(503, [("Content-Type", "text/html")], EXPIRED_GRID, id="another-content-type"),
+    pytest.param(503, [], EXPIRED_GRID, id="no-content-type"),
+    pytest.param(429, [PROBLEM_JSON], EXPIRED_GRID, id="a-429"),
+])
+def test_every_other_refusal_still_stops_the_host(serve, status, headers, body):
+    s = serve(_reply(status, [RETRY_AFTER] + headers, body))
+    http.begin_run(_cfg(run_budget_s=60))
+    with pytest.raises(http.HttpError) as ei:
+        http.get_bytes(s.url("/a"), _cfg(http_retries=2))
+    assert str(ei.value) == "127.0.0.1/a: refused (HTTP %d)" % status and ei.value.status == status
+    with pytest.raises(http.HttpSkipped):
+        http.get_bytes(s.url("/b"), _cfg(http_retries=2))
+    assert len(s.requests) == 1 and http.run_status()["down_hosts"] == ["127.0.0.1"]
+
+
+@pytest.mark.parametrize("head,rest", [
+    (b"Content-Length: 400\r\n\r\n", b""), (b"Content-Length: 400\r\n\r\n", b" " * 400),
+    (b"Transfer-Encoding: chunked\r\n\r\n", b"0" * 400)], ids=["silent", "trickling", "trickling-chunk-size"])
+def test_a_refusal_whose_body_does_not_come_is_not_waited_for(serve, monkeypatch, head, rest):
+    """The body only serves to tell the two kinds of refusal apart: a server that sends the
+    headers of one and then nothing, or a byte now and then, has refused. PROBLEM_READ_S ends
+    the wait, long before the socket timeout (8 s), the reply deadline (24 s) and the end of
+    the body (20 s) would."""
+    monkeypatch.setattr(http, "PROBLEM_READ_S", 0.2)
+
+    def slow(srv, conn, req):
+        conn.sendall(b"HTTP/1.1 503 X\r\nRetry-After: 300\r\nContent-Type: application/problem+json\r\n" + head)
+        _trickle(srv.stop, conn, [rest[i:i + 1] for i in range(len(rest))], 0.05)
+        srv.stop.wait(20)
+    s = serve(slow)
+    http.begin_run(_cfg(run_budget_s=60))
+    t0 = time.monotonic()
+    with pytest.raises(http.HttpError) as ei:
+        http.get_bytes(s.url("/a"), _cfg(http_timeout=8.0, http_retries=2))
+    assert time.monotonic() - t0 < 5.0
+    assert "refused (HTTP 503)" in str(ei.value) and len(s.requests) == 1
+    assert http.run_status()["down_hosts"] == ["127.0.0.1"]
+    assert signal.getitimer(signal.ITIMER_REAL)[0] == 0 and not http._ALARM_ARMED[0]
+
+
+def test_a_503_without_retry_after_is_retried_without_a_look_at_its_body(serve, monkeypatch):
+    """It is no refusal, whatever its body says: no wait for a body that may not come."""
+    monkeypatch.setattr(http, "_sleep", lambda s: None)
+    monkeypatch.setattr(http, "_one_address_problem", lambda *a: pytest.fail("the body was asked for"))
+    s = serve(_reply(503, [PROBLEM_JSON], EXPIRED_GRID))
+    http.begin_run(_cfg(run_budget_s=60))
+    with pytest.raises(http.HttpError) as ei:
+        http.get_bytes(s.url("/a"), _cfg(http_retries=2))
+    assert str(ei.value) == "HTTP 503 for 127.0.0.1/a" and len(s.requests) == 3
+    assert http.run_status()["down_hosts"] == []
+
+
+def test_the_log_names_the_problem_of_an_unknown_kind(serve, caplog):
+    """How another answer about one address would be noticed."""
+    s = serve(_reply(503, [RETRY_AFTER, PROBLEM_JSON], _problem(type="https://api.weather.gov/problems/New\x1b[2K")))
+    http.begin_run(_cfg(run_budget_s=60))
+    with caplog.at_level("INFO", logger="weather.http"), pytest.raises(http.HttpError):
+        http.get_bytes(s.url("/a"), _cfg())
+    lines = [r.getMessage() for r in caplog.records if "problem type" in r.getMessage()]
+    assert lines == ["127.0.0.1/a: HTTP 503 with the problem type 'https://api.weather.gov/problems/New\\x1b[2K'"]
+
+
 def test_http_error_carries_the_status_and_stays_compatible():
     assert http.HttpError("x").status is None
     assert str(http.HttpError("x")) == "x"
@@ -327,6 +440,20 @@ def test_a_404_names_host_and_path_only(serve):
         http.get_bytes(url, _cfg())
     assert str(ei.value) == "HTTP 404 for 127.0.0.1/zones/x"
     assert ei.value.status == 404
+
+
+def test_a_refused_payload_names_host_and_path_only(serve, tmp_path):
+    """A reply of the wrong shape, or a 304 with nothing cached: the error text goes to the page
+    and status.json, so it has the address without its query."""
+    s = serve(_reply(200, [], b"{}"))
+    cache = http.Cache(str(tmp_path / "cache"))
+    for get in (http.cached_json, http.cached_bytes):
+        res = get(_cfg(), cache, "k", "http://127.0.0.1:%d/x?token=secret" % s.port, 60, 60,
+                  validate=lambda body: False)
+        assert not res["ok"] and res["error"] == "unexpected payload shape from 127.0.0.1/x"
+    s = serve(_reply(304, [], b""))
+    res = http.cached_bytes(_cfg(), cache, "k2", "http://127.0.0.1:%d/x?token=secret" % s.port, 60, 60)
+    assert not res["ok"] and "127.0.0.1/x" in res["error"] and "secret" not in res["error"]
 
 
 def test_error_texts_are_clipped_and_free_of_control_characters():

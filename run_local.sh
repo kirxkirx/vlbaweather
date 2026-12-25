@@ -8,7 +8,8 @@
 # Usage:  ./run_local.sh [port] [out_dir]        (defaults: 8080, ./out)
 # Env:    INTERVAL=1800       seconds between generator runs (the deployment's 30 minutes);
 #                             VLBA_GLM_WINDOW_MIN follows it unless set (a longer window
-#                             would fetch the same lightning granules again every run)
+#                             would fetch the same lightning granules again every run),
+#                             and so does VLBA_PAGE_STALE_MIN above half an hour
 #         BIND=0.0.0.0        address the preview server listens on (0.0.0.0 = every
 #                             interface, so the page can be opened from other machines;
 #                             BIND=127.0.0.1 keeps it on this machine)
@@ -40,6 +41,11 @@ fi
 win=$(( (INTERVAL + 59) / 60 ))
 if [ "$win" -gt 60 ]; then win=60; fi
 export VLBA_GLM_WINDOW_MIN="${VLBA_GLM_WINDOW_MIN:-$win}"
+# The page calls itself outdated 75 minutes after its last run (VLBA_PAGE_STALE_MIN):
+# between two runs of a longer interval it must not.
+stale=$(( INTERVAL / 24 ))                         # 2.5 intervals, in minutes
+if [ "$stale" -gt 1440 ]; then stale=1440; fi      # the most the setting takes
+if [ "$stale" -gt 75 ]; then export VLBA_PAGE_STALE_MIN="${VLBA_PAGE_STALE_MIN:-$stale}"; fi
 BIND="${BIND:-0.0.0.0}"
 export WEATHER_OUT_DIR="$OUT"
 export WEATHER_CACHE_DIR="${WEATHER_CACHE_DIR:-./.cache-dev}"

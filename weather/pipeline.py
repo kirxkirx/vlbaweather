@@ -313,11 +313,18 @@ def _log_alert_areas(cfg) -> None:
 def _alert_area_gap(cfg, site: dict, meta: Dict[str, Any]) -> Optional[str]:
     """A run error when the alert query leaves out the state or territory of the site's own
     NWS zones (their ids start with its code: ``NMZ220`` is in NM), e.g. an explicit
-    ``WEATHER_ALERT_AREAS`` that predates a change of the site list. None when it is
-    covered, or when the zones are unknown."""
+    ``WEATHER_ALERT_AREAS`` that predates a change of the site list. While the zones are
+    unknown the site's position decides (``cfg.sites_outside_alert_areas``). None when it is
+    covered."""
     zone = meta.get("forecast_zone") or meta.get("county_zone")
     if not meta.get("ok") or not isinstance(zone, str) or len(zone) < 3:
-        return None
+        try:
+            here = [codes for s, codes in cfg.sites_outside_alert_areas if s.get("slug") == site.get("slug")]
+        except Exception:       # noqa: BLE001 - the alerts feed step reports this
+            here = []
+        return ("%s alerts not fetched: it lies in %s, which WEATHER_ALERT_AREAS=%s leaves out; "
+                "set it to auto or add the code"
+                % (site.get("slug"), " or ".join(here[0]), cfg.alert_areas)) if here else None
     try:
         codes = cfg.alert_area_codes
     except Exception:           # noqa: BLE001 - the alerts feed step reports this
@@ -492,13 +499,14 @@ MRMS_OUTSIDE_NOTE = RADAR_NOT_APPLICABLE
 
 
 def _radar_coverage_notes(frame: Any, frame_res: Dict[str, Any]) -> List[str]:
-    """A map wholly outside the MRMS grid (Alaska, Hawaii, Puerto Rico, ...) can show no
-    echoes; say so, so that an empty radar layer is not read as "no rain". Only while a
+    """The map of a site outside the MRMS grid (Alaska, Hawaii, Puerto Rico, ...) can show no
+    echoes there; say so, so that an empty radar layer is not read as "no rain". The site
+    decides, not the map: at 300 miles the edge of San Juan's reaches the grid. Only while a
     radar frame is loaded: otherwise the caption already says why there is no radar."""
     if frame is None or not frame_res.get("ok"):
         return []
     try:
-        outside = not geo.bbox_intersects(tuple(frame.bbox), geo.MRMS_BBOX)
+        outside = not geo.mrms_covers(frame.lat0, frame.lon0)
     except Exception:           # noqa: BLE001 - a note is not worth a failed site
         return []
     return [MRMS_OUTSIDE_NOTE] if outside else []

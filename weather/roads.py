@@ -859,11 +859,12 @@ def _clean_title(t: str) -> str:
 # "Difficult Driving Conditions exist throughout the Socorro - 41-57 area.": a condition for
 # a whole NMDOT patrol area, placed at one point of it (not on a road).
 _AREA_WIDE = re.compile(r"\bexists? throughout the\b.*\barea\b", re.I)
-# NMDOT re-saves many events at once: an "Update Date" with a non-zero fraction of a second
-# shared by this many items is a batch stamp, not an update (live 2026-09-23: 19, 14, 12 and 7
-# events shared four such stamps, posted between 2021 and 2026).
+# NMDOT re-saves many events at once, district by district: an "Update Date" with seconds that
+# this many items share is a batch stamp, not an update (live 2026-09-23: 19, 14, 12 and 7
+# events shared four such stamps, posted between 2021 and 2026; live 2026-12-24: 25, 22, 13,
+# 12 and 12 events shared five, by then written without the fraction of the second).
 BATCH_MIN = 3
-_FRACTION = re.compile(r"\.\d*[1-9]\d*\s*$")
+_TO_THE_SECOND = re.compile(r"\d:\d\d:\d\d")
 
 
 def batch_stamps(items: Iterable[dict]) -> set:
@@ -871,7 +872,7 @@ def batch_stamps(items: Iterable[dict]) -> set:
     counts: Dict[str, int] = {}
     for it in items:
         raw = (it or {}).get("updated_raw") or ""
-        if _FRACTION.search(raw):
+        if _TO_THE_SECOND.search(raw):
             counts[raw] = counts.get(raw, 0) + 1
     return {raw for raw, n in counts.items() if n >= BATCH_MIN}
 
@@ -993,6 +994,11 @@ def fetch_nm_roads(cfg, cache) -> Dict[str, Any]:
         return _failed_nm("NMRoads processing failed: %s: %s" % (type(e).__name__, e))
 
 
+def _many(n: int, total: int) -> bool:
+    """More than the few events that may differ between the two files of one run."""
+    return n > max(ORPHAN_MIN, ORPHAN_SHARE * total)
+
+
 def _fetch_nm_roads(cfg, cache) -> Dict[str, Any]:
     max_stale = _cfgv(cfg, "roads_max_stale", 3600)
     water = bool(_cfgv(cfg, "roads_water", True))
@@ -1042,6 +1048,16 @@ def _fetch_nm_roads(cfg, cache) -> Dict[str, Any]:
     pairs: List[Tuple[Optional[dict], Optional[dict]]]
     if json_first:
         pairs = [(f, (items or {}).get(f["id"])) for f in feats or []]
+        if items and not jres.get("stale") and not rres.get("stale"):
+            # Both files are of this run: an event that only rss.xml has is open as well, just
+            # without its line (nmroads.json came empty, or short). Not where the ids match in
+            # neither direction: the same events would be listed twice.
+            rss_only = [(None, it) for g, it in items.items() if g not in by_id]
+            if not _many(sum(1 for f, it in pairs if it is None), len(pairs)):
+                pairs += rss_only
+                if _many(len(rss_only), len(items)):
+                    errors.append("%d of %d events not found in nmroads.json: shown as points"
+                                  % (len(rss_only), len(items)))
     else:
         pairs = [(by_id.get(g), it) for g, it in (items or {}).items()]
     if len(pairs) > NM_MAX_EVENTS:
@@ -1117,7 +1133,7 @@ def _fetch_nm_roads(cfg, cache) -> Dict[str, Any]:
     events.sort(key=_event_order)
     if orphans:
         untold = sum(1 for ev in events if id(ev) in orphan_evs) if json_first else 0
-        if untold or len(orphans) > max(ORPHAN_MIN, ORPHAN_SHARE * len(pairs)):
+        if untold or _many(len(orphans), len(pairs)):
             msg = ("%d of %d events not found in %s (ids do not match)"
                    % (len(orphans), len(pairs), "rss.xml" if json_first else "nmroads.json"))
             if untold:

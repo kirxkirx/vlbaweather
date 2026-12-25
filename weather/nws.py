@@ -132,8 +132,18 @@ def _valid_forecast(d: Any) -> bool:
 
 
 def _valid_stations(d: Any) -> bool:
-    return isinstance(d, dict) and (isinstance(d.get("observationStations"), list)
-                                    or isinstance(d.get("features"), list))
+    """A station list is only worth keeping (for a week) when it names a station. NWS now and
+    then answers a grid cell that has stations with an empty list (on 2026-12-16 for five
+    antennas of the VLBA at once, which lost their station reports for the whole week). That
+    is a failed fetch: the last good list is used, and the next run asks again."""
+    return isinstance(d, dict) and bool(_station_list(d))
+
+
+def _stations_ttl(cache, key: str) -> float:
+    """How long the station list on disk counts as fresh: ``STATIONS_TTL``, but no time at
+    all for one that names no station (kept by an older version)."""
+    old, _age = cache.get_any(key)
+    return STATIONS_TTL if old is None or _valid_stations(old) else float("-inf")
 
 
 def _valid_observation(d: Any) -> bool:
@@ -498,9 +508,9 @@ def _station_list(data: dict) -> List[Tuple[str, str]]:
     for feat in feats if isinstance(feats, list) else []:
         if not isinstance(feat, dict):
             continue
-        props = feat.get("properties") or {}
+        props = _props(feat) or {}
         sid = props.get("stationIdentifier") or _last_segment(feat.get("id"))
-        if sid:
+        if sid and isinstance(sid, str):
             names[sid] = props.get("name") or ""
             order.append(sid)
     urls = data.get("observationStations")
@@ -575,8 +585,9 @@ def observation(cfg, cache, site: dict, meta: Optional[dict]) -> dict:
     if _not_provided(meta) and not (meta or {}).get("stations_url"):
         out.update(_not_provided_status())
         return out
-    sres = _fetch(cfg, cache, "stations/%s" % _loc(site), (meta or {}).get("stations_url"),
-                  STATIONS_TTL, STATIONS_MAX_STALE, _valid_stations,
+    key = "stations/%s" % _loc(site)
+    sres = _fetch(cfg, cache, key, (meta or {}).get("stations_url"),
+                  _stations_ttl(cache, key), STATIONS_MAX_STALE, _valid_stations,
                   why=_url_why(meta, "stations_url"))
     if not sres["ok"]:
         out["error"] = "station list unavailable: %s" % sres["error"]

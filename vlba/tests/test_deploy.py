@@ -440,6 +440,18 @@ def _stub_output(text):
     return json.loads(lines[-1].split("STUB-OUT ", 1)[1])
 
 
+def _wrapper_copy(tmp_path, name, etc):
+    """A copy of the cron wrapper in a checkout of its own, whose generator is the stub and
+    whose ``etc`` file is tmp_path/etc.env."""
+    text = _read("deploy", name)
+    assert etc in text.split("env_files=")[2]           # (the default; the first is ENV_FILES)
+    repo = tmp_path / "checkout"
+    (repo / "deploy").mkdir(parents=True)
+    (repo / "deploy" / name).write_text(text.replace(etc, str(tmp_path / "etc.env")))
+    (repo / "make_vlba_page.py").write_text(STUB_GENERATOR)
+    return repo / "deploy" / name
+
+
 def _wrapper_env(tmp_path, **extra):
     """A cron-like environment: no inherited WEATHER_* / VLBA_* variables, HOME in tmp_path,
     no system env files (ENV_FILES), the stub generator run by this test's Python."""
@@ -455,11 +467,11 @@ def _wrapper_env(tmp_path, **extra):
     return dict((k, v) for k, v in env.items() if v is not None)
 
 
-def _run_wrapper(env, cwd):
+def _run_wrapper(env, cwd, wrapper=WRAPPER):
     # cron runs the script through its #!/bin/sh line; LWA_TEST_SH=/path/to/dash (or
     # "busybox ash") repeats these tests under another POSIX shell.
     shell = os.environ.get("LWA_TEST_SH", "/bin/sh").split()
-    return subprocess.run(shell + [WRAPPER], env=env, cwd=str(cwd),
+    return subprocess.run(shell + [str(wrapper)], env=env, cwd=str(cwd),
                           capture_output=True, text=True, timeout=60)
 
 
@@ -565,22 +577,23 @@ def test_cron_wrapper_passes_the_warning_switch_off(tmp_path, monkeypatch):
 
 @needs_non_root
 def test_cron_wrapper_default_env_files_are_etc_then_home(tmp_path):
-    """Without ENV_FILES the wrapper reads /etc/vlbaweather.env, then ~/vlbaweather.env (the
-    home file sets everything this test depends on, so a real /etc file cannot interfere);
-    local-weather-awareness's ~/local-weather-awareness.env is NOT read."""
+    """Without ENV_FILES the wrapper reads /etc/vlbaweather.env, then ~/vlbaweather.env;
+    local-weather-awareness's ~/local-weather-awareness.env is NOT read. A copy of it in a
+    checkout of its own does here, with that /etc file beside it: where the real one was read
+    and the home file was not (umask 002, a blank in TMPDIR), the real generator ran with the
+    live settings."""
+    wrapper = _wrapper_copy(tmp_path, "vlbaweather-cron.sh", "/etc/vlbaweather.env")
     env = _wrapper_env(tmp_path, ENV_FILES=None)
-    for k in ("WEATHER_PYTHON", "WEATHER_GENERATOR", "WEATHER_LOG"):
+    for k in ("WEATHER_PYTHON", "WEATHER_GENERATOR"):       # (WEATHER_LOG=- stays: nothing in the system log)
         env.pop(k)
-    (tmp_path / "gen.py").write_text(STUB_GENERATOR)
-    (tmp_path / "home" / "vlbaweather.env").write_text(
-        "WEATHER_PYTHON=%s\nWEATHER_GENERATOR=%s\nWEATHER_LOG=-\nWEATHER_FROM_HOME=yes\n"
-        % (sys.executable, tmp_path / "gen.py"))
+    (tmp_path / "etc.env").write_text("WEATHER_PYTHON=%s\nWEATHER_FROM_ETC=yes\nWEATHER_WHO=etc\n" % sys.executable)
+    (tmp_path / "home" / "vlbaweather.env").write_text("WEATHER_FROM_HOME=yes\nWEATHER_WHO=home\n")
     (tmp_path / "home" / "local-weather-awareness.env").write_text("WEATHER_FROM_PARENT=yes\n")
-    r = _run_wrapper(env, tmp_path)
+    r = _run_wrapper(env, tmp_path, wrapper)
     assert r.returncode == 0, r.stdout + r.stderr
     got = _stub_output(r.stdout)["env"]
-    assert got["WEATHER_FROM_HOME"] == "yes" and "WEATHER_FROM_PARENT" not in got
-    assert "/etc/vlbaweather.env" in _read("deploy", "vlbaweather-cron.sh")
+    assert (got["WEATHER_FROM_ETC"], got["WEATHER_FROM_HOME"], got["WEATHER_WHO"]) == ("yes", "yes", "home")
+    assert "WEATHER_FROM_PARENT" not in got
 
 
 @needs_non_root
@@ -764,14 +777,14 @@ def test_cron_installer_syntax_and_flags():
 
 def test_env_file_helpers_identical_in_both_installers():
     """install.sh and install-cron.sh must read the env files the same way (and the way the
-    wrapper does): their env_lookup / env_source / canon functions are kept identical, as
-    are the directory helpers."""
+    wrapper does): their env_value / env_lookup / env_source / canon functions are kept
+    identical, as are the directory helpers."""
     def funcs(text):
         return dict((m.group(1), m.group(0)) for m in re.finditer(
-            r"^(env_lookup|env_source|canon|file_trusted|path_from_trusted_file|root_safe|"
+            r"^(env_value|env_lookup|env_source|canon|file_trusted|path_from_trusted_file|root_safe|"
             r"prepare_dir)\(\) \{.*?^\}$", text, re.M | re.S))
     a, b = funcs(_read("deploy", "install.sh")), funcs(_read("deploy", "install-cron.sh"))
-    assert set(a) == {"env_lookup", "env_source", "canon", "file_trusted",
+    assert set(a) == {"env_value", "env_lookup", "env_source", "canon", "file_trusted",
                       "path_from_trusted_file", "root_safe", "prepare_dir"}
     assert a == b
     # ... and their code is local-weather-awareness's, apart from the service's own names
@@ -931,6 +944,9 @@ def test_installers_print_this_deployments_address(tmp_path):
     which only the example deployment has."""
     envf = tmp_path / "site.env"
     envf.write_text("WEATHER_PAGE_URL = https://wx.example.org/vlbaweather\n")
+    # (this host's own name is of no interest here; _cron_dry_run puts stubbin on PATH)
+    _stub(tmp_path / "stubbin", "hostname", "echo wx-host.example.org")
+    path = "%s:%s" % (tmp_path / "stubbin", os.environ.get("PATH", "/usr/bin:/bin"))
     r, _ = _cron_dry_run(tmp_path, ENV_FILES=str(envf))
     assert r.returncode == 0, r.stdout + r.stderr
     assert "  check:    curl -I https://wx.example.org/vlbaweather/\n" in r.stdout
@@ -938,18 +954,20 @@ def test_installers_print_this_deployments_address(tmp_path):
     assert "WEATHER_PAGE_URL is not set" not in r.stdout
     r, _ = _cron_dry_run(tmp_path)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert re.search(r"^  check:    curl -I https://\S+/vlbaweather/$", r.stdout, re.M)
+    assert "  check:    curl -I https://wx-host.example.org/vlbaweather/\n" in r.stdout
     assert "WEATHER_PAGE_URL is not set, so the page footer shows no address" in r.stdout
     r2 = _dry_run(tmp_path, OUT_DIR=str(tmp_path / "www"), CACHE_DIR=str(tmp_path / "cache"),
-                  ENV_FILES=str(envf))
+                  ENV_FILES=str(envf), PATH=path)
     assert r2.returncode == 0, r2.stdout + r2.stderr
     assert "  then:   curl -I https://wx.example.org/vlbaweather/\n" in r2.stdout
     assert "  page:   https://wx.example.org/vlbaweather/\n" in r2.stdout
     r2 = _dry_run(tmp_path, OUT_DIR=str(tmp_path / "www"), CACHE_DIR=str(tmp_path / "cache"),
-                  ENV_FILES=str(tmp_path / "absent.env"))
+                  ENV_FILES=str(tmp_path / "absent.env"), PATH=path)
     assert r2.returncode == 0, r2.stdout + r2.stderr
     assert "WEATHER_PAGE_URL is not set, so the page footer shows no address" in r2.stdout
     for out in (r.stdout, r2.stdout):
+        # (the document roots the installer reports are those of the host the test runs on)
+        out = re.sub(r"(?m)^ *DocumentRoot\(s\) configured here: .*$", "", out)
         assert "tau.kirx.net" not in out and "/myweather" not in out
     # the install files are host-neutral: no deploy file, the env example or run_local.sh
     # names the example deployment's host (the README links to its page)
@@ -1158,10 +1176,16 @@ def _get(port):
         conn.close()
 
 
+def _heed_ctrl_c():
+    """A suite started in the background ("pytest ... &") has SIGINT ignored, its children
+    inherit that, and no shell can trap a signal it was started ignoring."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
 def _start_run_local(env, port, out):
     return subprocess.Popen(["bash", RUN_LOCAL, str(port), str(out)], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            start_new_session=True)
+                            start_new_session=True, preexec_fn=_heed_ctrl_c)
 
 
 def _cleanup(proc, pids_file):

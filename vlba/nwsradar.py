@@ -473,7 +473,10 @@ def fetch(cfg, cache, site: dict, frame, now: Optional[datetime] = None) -> dict
     except ValueError as e:
         log.warning("%s: cached composite unusable: %s", site.get("slug"), e)
         return res
-    res.update(ok=True, stale=True, ts=util.parse_iso(meta.get("ts")), url=meta.get("url") or url)
+    ts = util.parse_iso(meta.get("ts"))
+    if ts is not None:          # the age of its echoes: a frame is minutes old when it is fetched
+        res["age_s"] = max(age, (util.utcnow() - ts).total_seconds())
+    res.update(ok=True, stale=True, ts=ts, url=meta.get("url") or url)
     log.info("%s: using the cached %s from %s (%s old)", site.get("slug"), region["label"],
              meta.get("ts"), util.fmt_age(age))
     return res

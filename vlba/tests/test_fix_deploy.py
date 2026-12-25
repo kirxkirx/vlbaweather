@@ -25,6 +25,7 @@ from vlba.config import VlbaConfig
 from vlba.sites import SITES
 from vlba.tests import test_deploy as td
 from vlba.tests import test_page as tp
+from weather.config import expand_path
 
 ROOT, DEPLOY = td.ROOT, td.DEPLOY
 CRON_INSTALLER, INSTALLER, WRAPPER = td.CRON_INSTALLER, td.INSTALLER, td.WRAPPER
@@ -475,6 +476,14 @@ def test_install_sh_renders_no_home_env_file_and_warns_about_one(tmp_path):
     assert "Move its settings to /etc/vlbaweather.env" in r.stderr
 
 
+@needs_user
+def test_install_sh_checks_python_the_way_the_unit_runs_it(tmp_path):
+    """The unit sets PYTHONNOUSERSITE=1, so a Pillow or numpy that only ~/.local has does not
+    count: the installer's own checks run with it as well and cannot call such a host complete."""
+    r = _harness("install.sh", "as_run_user 'printenv PYTHONNOUSERSITE'", tmp_path)
+    assert r.returncode == 0 and r.stdout == "1\n", r.stdout + r.stderr
+
+
 # ---- the cron wrapper: #34, #35, #65 -----------------------------------------------------------------
 def _shells():
     out = [os.environ.get("LWA_TEST_SH", "/bin/sh")]
@@ -511,7 +520,7 @@ def test_wrapper_timeout_out_of_range_falls_back_to_600(tmp_path, shell):
 
 @td.needs_non_root
 @pytest.mark.parametrize("shell", _shells())
-def test_wrapper_skips_env_files_others_can_change(tmp_path, shell):
+def test_wrapper_stops_on_an_env_file_others_can_change(tmp_path, shell):
     good = tmp_path / "good.env"
     good.write_text("WEATHER_FROM_GOOD=1\n")
     good.chmod(0o644)
@@ -524,14 +533,16 @@ def test_wrapper_skips_env_files_others_can_change(tmp_path, shell):
     in_shared = shared / "in.env"
     in_shared.write_text("WEATHER_FROM_SHARED=1\n")
     in_shared.chmod(0o644)
-    r = _wrap(tmp_path, shell, ENV_FILES="%s %s %s" % (good, loose, in_shared))
-    assert r.returncode == 0, r.stdout + r.stderr
+    # not on the rest of the settings either: that page would be for other sites, or elsewhere
+    for bad in (loose, in_shared):
+        r = _wrap(tmp_path, shell, ENV_FILES="%s %s" % (good, bad))
+        assert r.returncode == 2 and "STUB-OUT" not in r.stdout, r.stdout + r.stderr
+        assert "vlbaweather-cron: refused the env file %s" % bad in r.stdout and "LD_PRELOAD" not in r.stderr
+    shared.chmod(0o755)
+    r = _wrap(tmp_path, shell, ENV_FILES="%s %s" % (good, in_shared))
     got = td._stub_output(r.stdout)["env"]
-    assert got.get("WEATHER_FROM_GOOD") == "1"
-    assert "WEATHER_FROM_LOOSE" not in got and "WEATHER_FROM_SHARED" not in got
-    assert "vlbaweather-cron: skipped the env file %s" % loose in r.stdout
-    assert "vlbaweather-cron: skipped the env file %s" % in_shared in r.stdout
-    assert "LD_PRELOAD" not in r.stderr
+    assert r.returncode == 0 and "refused" not in r.stdout, r.stdout + r.stderr
+    assert (got["WEATHER_FROM_GOOD"], got["WEATHER_FROM_SHARED"]) == ("1", "1")
 
 
 @td.needs_non_root
@@ -710,6 +721,27 @@ def local_env(tmp_path):
     return env, tmp_path
 
 
+@td.needs_bash
+@pytest.mark.parametrize("interval, preset, limit", [("1800", None, "unset"), ("7200", None, "300"), ("7200", "90", "90"),
+                                                     ("90000", None, "1440")])
+def test_run_local_page_is_not_outdated_between_two_runs(local_env, interval, preset, limit):
+    """The page says that it is no longer being updated once it is older than
+    VLBA_PAGE_STALE_MIN: with a longer INTERVAL it said so between any two runs."""
+    env, tmp = local_env
+    stub = tmp / "stub" / "python3"
+    stub.write_text(stub.read_text().replace("echo $$", "echo \"${VLBA_PAGE_STALE_MIN:-unset}\" > \"$STUB_PIDS.limit\"; echo $$"))
+    env = dict(env, INTERVAL=interval, **({"VLBA_PAGE_STALE_MIN": preset} if preset else {}))
+    pids = tmp / "gen.pids"
+    proc = td._start_run_local(env, td._free_port(), tmp / "out")
+    try:
+        assert td._wait_until(lambda: td._gen_pids(pids), 15), "the generator did not start"
+        os.kill(proc.pid, td.signal.SIGTERM)
+        proc.communicate(timeout=15)
+    finally:
+        td._cleanup(proc, pids)
+    assert (tmp / "gen.pids.limit").read_text().strip() == limit
+
+
 # ---- 1.8: CI -----------------------------------------------------------------------------------------
 def test_ci_token_is_read_only_and_actions_are_pinned():
     ci = td._read(".github", "workflows", "ci.yml")
@@ -746,8 +778,8 @@ def test_publish_check_reports_skipped_or_failed_never_a_silent_pass(tmp_path):
 
 # ---- review: the installer says when the wrapper will skip an env file (#35) --------------------
 @needs_user
-def test_cron_installer_warns_about_an_env_file_the_wrapper_skips(tmp_path):
-    """The wrapper now skips an env file that it, its link target or their directories let
+def test_cron_installer_warns_about_an_env_file_the_wrapper_refuses(tmp_path):
+    """The wrapper refuses an env file that it, its link target or their directories let
     group or others write (a home file saved under umask 002, say). The installer says so,
     with the same rule, instead of leaving it to a line in the cron log."""
     envf = tmp_path / "home.env"
@@ -767,17 +799,18 @@ def test_cron_installer_warns_about_an_env_file_the_wrapper_skips(tmp_path):
                            CACHE_DIR=str(tmp_path / "cache"), ENV_FILES=str(target))
         shared.chmod(0o755)
         assert r.returncode == 0, r.stdout + r.stderr
-        assert ("WARNING: the cron wrapper skips the env file %s" % target in r.stderr) is warned, \
+        assert ("WARNING: the cron wrapper refuses the env file %s" % target in r.stderr) is warned, \
             (oct(mode), oct(dmode), r.stderr)
     # the wrapper's own verdict on the same files agrees
     envf.chmod(0o664)
-    for f, dmode, skipped in ((envf, 0o755, True), (link, 0o777, True), (link, 0o755, False)):
+    for f, dmode, refused in ((envf, 0o755, True), (link, 0o777, True), (link, 0o755, False)):
         shared.chmod(dmode)
         env = td._wrapper_env(tmp_path, ENV_FILES=str(f))
         r = subprocess.run(["sh", WRAPPER], env=env, cwd=str(tmp_path), capture_output=True,
                            text=True, timeout=60)
         shared.chmod(0o755)
-        assert ("skipped the env file %s" % f in r.stdout) is skipped, r.stdout
+        assert ("refused the env file %s" % f in r.stdout) is refused, r.stdout
+        assert r.returncode == (2 if refused else 0)
 
 
 @needs_user
@@ -807,3 +840,140 @@ def test_checkout_warning_cannot_be_erased_by_a_file_name(tmp_path, script):
     assert r.returncode == 0, r.stderr
     assert "%s/deploy/x[2K[1Ay (owner %s, mode 666)" % (copy, ME) in r.stderr, r.stderr
     assert "\x1b" not in r.stderr and "\r" not in r.stderr
+
+
+# ---- "cmd | grep -q" under pipefail (ShellCheck SC2337) -------------------------------------------
+@needs_user
+@pytest.mark.parametrize("service,warned", (("cronie", False), ("sshd", True)))
+def test_cron_service_in_a_runlevel_is_found_in_a_long_list(tmp_path, service, warned):
+    """grep -q leaves at the first match, so in a pipe the rest of the list broke rc-update's
+    pipe, and with pipefail a cron service that is in a runlevel read as none."""
+    td._stub(tmp_path / "stubbin", "rc-update",
+             'echo "               %s |      default"; sleep 0.3\n'
+             'i=0; while [ $i -lt 500 ]; do echo "            service$i |      default"; i=$((i + 1)); done' % service)
+    r, _ = td._cron_dry_run(tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert ("no cron service is in an OpenRC runlevel" in r.stderr) is warned, r.stderr
+
+
+@needs_user
+@pytest.mark.parametrize("script", INSTALLERS)
+def test_a_leftover_placeholder_stops_the_installer_in_a_long_file(tmp_path, script):
+    copy = tmp_path / "checkout"
+    shutil.copytree(DEPLOY, str(copy / "deploy"))
+    shutil.copytree(os.path.join(ROOT, "weather"), str(copy / "weather"),
+                    ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    shutil.copy2(os.path.join(ROOT, "make_vlba_page.py"), str(copy / "make_vlba_page.py"))
+    snippet = copy / "deploy" / "apache-vlbaweather.conf"
+    snippet.write_text("Define X __NOT_FILLED__\n" + "Define Y a-long-file\n" * 20000 + snippet.read_text())
+    bindir = _stubbin(tmp_path)
+    e = dict(os.environ, DRY_RUN="1", RUN_USER=ME, PATH="%s:%s" % (bindir, os.environ["PATH"]),
+             ENV_FILES=str(tmp_path / "absent.env"), SYSTEM_ENV_FILE=str(tmp_path / "absent-system.env"),
+             GENTOO_DOCROOT=str(tmp_path / "no-htdocs"), CACHE_DIR=str(tmp_path / "cache"))
+    e.pop("SUDO_USER", None)
+    r = subprocess.run(["bash", str(copy / "deploy" / script), str(tmp_path / "www")], env=e,
+                       capture_output=True, text=True, cwd=str(tmp_path), timeout=120)
+    m = re.search(r"(?:preview files|rendered files) go to (\S+)", r.stdout)
+    if m:
+        shutil.rmtree(m.group(1), ignore_errors=True)
+    assert r.returncode != 0
+    assert "unrendered placeholder in %s: __NOT_FILLED__" % snippet in r.stderr, r.stderr
+
+
+# ---- the paths of the env files, read as the generator and the wrapper read them ---------------
+@needs_user
+@pytest.mark.parametrize("script", INSTALLERS)
+def test_a_leading_tilde_is_the_run_users_home_as_the_generator_reads_it(tmp_path, script, monkeypatch):
+    """"~" and "~<run user>" stand for the run user's home in every path, the output directory
+    included; "~apache/x" once became "/var/wwwapache/x" and "~/x" was refused."""
+    home, envf = tmp_path / "home", tmp_path / "paths.env"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for out, cache in (("~/www", "~/cache"), ("~%s/www" % ME, "~%s/cache/" % ME)):
+        envf.write_text("WEATHER_OUT_DIR=%s\nWEATHER_CACHE_DIR=%s\n" % (out, cache))
+        envf.chmod(0o644)
+        r, _, _ = _install(tmp_path, script, home=home, ENV_FILES=str(envf))
+        assert r.returncode == 0, (out, r.stdout + r.stderr)
+        assert "output:    %s/www\n" % home in r.stdout and "cache:     %s/cache\n" % home in r.stdout
+        if out.startswith("~/"):                # "~<name>" is looked up in the real passwd file
+            assert expand_path(out, "x") == "%s/www" % home
+        r, _, _ = _install(tmp_path, script, out, home=home, CACHE_DIR=cache)      # requested here
+        assert r.returncode == 0, (out, r.stdout + r.stderr)
+        assert "output:    %s/www\n" % home in r.stdout and "cache:     %s/cache\n" % home in r.stdout
+        # a private file named that way is found in the public directory
+        envf.write_text("WEATHER_LOCK_FILE=%s/run.lock\n" % out)
+        r, _, _ = _install(tmp_path, script, str(home / "www"), home=home, ENV_FILES=str(envf),
+                           CACHE_DIR=str(tmp_path / "cache"))
+        assert r.returncode != 0 and "lies in the output directory %s/www" % home in r.stderr, r.stderr
+    for foreign in ("~root/www", "~%sx/www" % ME):          # another account's home: never guessed
+        r, _, _ = _install(tmp_path, script, foreign, home=home, CACHE_DIR=str(tmp_path / "cache"))
+        assert r.returncode != 0 and "path must be absolute: %s" % foreign in r.stderr, r.stderr
+
+
+@needs_user
+@pytest.mark.parametrize("script", INSTALLERS)
+def test_an_empty_quoted_path_sets_nothing_as_for_the_wrapper(tmp_path, script):
+    envf = tmp_path / "paths.env"
+    envf.write_text('WEATHER_OUT_DIR = "%s"\nWEATHER_OUT_DIR=""\nWEATHER_CACHE_DIR=\'\'\n' % (tmp_path / "www"))
+    envf.chmod(0o644)
+    r, files, _ = _install(tmp_path, script, home=tmp_path / "home", ENV_FILES=str(envf),
+                           SYSTEM_ENV_FILE=str(envf))
+    assert r.returncode == 0, r.stdout + r.stderr
+    default = "%s/.cache/vlbaweather" % (tmp_path / "home")
+    assert "output:    %s\n" % (tmp_path / "www") in r.stdout and "cache:     %s\n" % default in r.stdout
+    if script == "install-cron.sh":
+        # only what the wrapper would not find is added: the cache directory
+        added = files["vlbaweather.env"].decode().split("# added by", 1)[1].splitlines()[1:]
+        assert added == ["WEATHER_CACHE_DIR=%s" % default]
+
+
+@needs_user
+@pytest.mark.parametrize("script", INSTALLERS)
+def test_a_preview_that_cannot_read_an_env_file_stops(tmp_path, script):
+    """The paths may be set in it: a preview by an ordinary account showed the default ones."""
+    envf = tmp_path / "secret.env"
+    envf.write_text("WEATHER_OUT_DIR=/srv/example\n")
+    envf.chmod(0o000)
+    try:
+        if os.access(str(envf), os.R_OK):
+            pytest.skip("this user can read a mode-000 file")
+        r, _, _ = _install(tmp_path, script, ENV_FILES="%s %s" % (tmp_path / "absent.env", envf))
+    finally:
+        envf.chmod(0o600)
+    assert r.returncode != 0 and "output:" not in r.stdout, r.stdout
+    assert "cannot read %s as %s" % (envf, ME) in r.stderr and "sudo DRY_RUN=1" in r.stderr, r.stderr
+
+
+def test_the_first_run_shows_only_the_status_it_wrote_itself(tmp_path):
+    """A first run that failed before it wrote anything was followed by the health line of an
+    earlier run's status.json."""
+    with open(CRON_INSTALLER, encoding="utf-8") as f:
+        block = re.search(r'^    rc=0\n(?:    : > [^\n]*\n)?    detached su .*?^    fi\n(?=fi$)', f.read(), re.M | re.S)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "status.json").write_text('{"ok": true, "page_written": true, "problems": ["of an earlier run"]}')
+    os.utime(str(out / "status.json"), (1.0e9, 1.0e9))
+
+    def first_run(detached):
+        code = "\n".join([
+            'set -u', 'as_run_user() { sh -c "$1"; }', 'detached() { %s; }' % detached,
+            'OUT_DIR=%s WORK=%s PY=%s RUN_USER=me FIRST_RUN=x' % (out, tmp_path, sys.executable), block.group(0)])
+        r = subprocess.run(["bash", "-c", code], capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, r.stderr
+        return r.stdout + r.stderr
+    text = first_run("return 2")
+    assert "the first run exited with status 2" in text and "status.json:" not in text, text
+    text = first_run("sleep 0.1; printf '{\"ok\": false, \"page_written\": true, \"problems\": [\"radar\"]}'"
+                     " > \"$OUT_DIR/status.json\"")
+    assert "first run: exit status 0" in text and "status.json: ok=False page_written=True problems: radar" in text, text
+
+
+@td.needs_non_root
+@pytest.mark.parametrize("shell", _shells())
+def test_wrapper_log_below_the_run_users_named_home(tmp_path, shell):
+    """"~<this user>/x" is the home directory for config.py: the log goes there too, and not
+    into a directory called "~<this user>" of the checkout."""
+    r = _wrap(tmp_path, shell, WEATHER_LOG="~%s/logs/cron.log" % ME)
+    assert r.returncode == 0 and "STUB-OUT" not in r.stdout, r.stdout + r.stderr
+    assert "STUB-OUT" in (tmp_path / "home" / "logs" / "cron.log").read_text()
+    assert not os.path.lexists(os.path.join(ROOT, "~%s" % ME))

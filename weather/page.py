@@ -47,8 +47,8 @@ import math
 import os
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import urlencode
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import urlencode, urlsplit
 
 from . import util
 
@@ -587,7 +587,7 @@ PAGE_CSS = """  body { margin: 0; }
   .pageage.note { font-size: 13.5px; font-weight: 400; color: var(--warn); background: var(--warnbg); }
   .page.outdated .noalerts, .page.outdated .abox, .page.outdated .acard { opacity: .6; }
   .page.outdated .noalerts { color: var(--muted); }
-  .page.outdated .noalerts .dot, .page.outdated .pills .dot { background: var(--faint); }
+  .page.outdated .noalerts .dot, .page.outdated .pills .dot, .page.outdated .nav .dot { background: var(--faint); }
 
   .pills { display: flex; gap: 8px; flex-wrap: wrap; margin: 14px 0 0; }
   .pill { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px;
@@ -946,7 +946,8 @@ def _masthead_html(cfg, gen: datetime, first_tz: str, night: bool) -> str:
 
 def _nav_html(sites: List[dict]) -> str:
     """Sticky site links; a coloured badge shows how many alerts are AT each site, in the
-    colour of the top-ranked one."""
+    colour of the top-ranked one. The dot is green only where it is known that there is none:
+    grey while a site's alerts are unknown, amber with one that could not be placed."""
     links = []
     for s in sites:
         slug, name = _site_ident(s)
@@ -958,6 +959,10 @@ def _nav_html(sites: List[dict]) -> str:
             badge = (' <span class="badge" style="background:%s;color:%s" title="%d alert(s) at %s">%d</span>'
                      % (col, _text_on(col), len(at), _e(name), len(at)))
             dot = " warnc"
+        elif _unplaced(s):
+            dot = " warnc"
+        elif _is_dict(s) and _alerts_unknown(s.get("alerts_feed")):
+            dot = " off"
         links.append('  <a class="pill" href="#%s"><span class="dot%s"></span>%s%s</a>\n'
                      % (_e(site_anchor(slug)), dot, _e(name), badge))
     return '<nav class="nav" aria-label="Sites">\n%s</nav>\n' % "".join(links)
@@ -986,6 +991,15 @@ def _alert_id(a: dict) -> Optional[str]:
     return aid if isinstance(aid, str) and aid else None
 
 
+def _site_links_by(text: Callable[[dict], str], sites: List[dict]) -> List[Tuple[str, List[str]]]:
+    """``sites`` grouped by what ``text`` says of each: (text, links to the sites' sections)."""
+    groups: Dict[str, List[str]] = {}
+    for s in sites:
+        slug, name = _site_ident(s)
+        groups.setdefault(text(s), []).append('<a href="#%s">%s</a>' % (_e(site_anchor(slug)), _e(name)))
+    return list(groups.items())
+
+
 def _banner_html(run: dict, sites: List[dict]) -> str:
     """One coloured box per distinct alert (across all sites): event, threat and severity
     chips, which sites it is AT or NEAR (linked), its time span in the first affected
@@ -1009,14 +1023,21 @@ def _banner_html(run: dict, sites: List[dict]) -> str:
     parts = ['<div class="banner" id="alerts">\n', _feed_warning_html(run.get("alerts"))]
     road_line = _guard("road closures banner", _roads_banner_html, sites)
     # sites whose alerts could not be had this run (``alerts_feed`` of the entry, where the
-    # run dict carries one: the feed unreadable, or the site's own step failed)
-    unknown = [_site_ident(s) for s in sites if _is_dict(s) and _alerts_unknown(s.get("alerts_feed"))]
+    # run dict carries one: the feed unreadable, or the site's own step failed), and sites
+    # with alerts that could not be placed: one line for all sites with the same trouble
+    unknown = [s for s in sites if _is_dict(s) and _alerts_unknown(s.get("alerts_feed"))]
+    unplaced = [s for s in sites if _unplaced(s)]
+    maybe_near = [s for s in sites if _maybe_near(s)]
     feed = run.get("alerts")
     unknown_line = ""
-    if _is_dict(feed) and feed.get("ok") and unknown:
-        unknown_line = ('<p class="feedwarn">Alerts unknown for %s: the site could not be worked out this '
-                        'run.</p>\n' % " · ".join('<a href="#%s">%s</a>' % (_e(site_anchor(sl)), _e(nm))
-                                                  for sl, nm in unknown))
+    if _is_dict(feed) and feed.get("ok"):
+        for why, links in _site_links_by(lambda s: str(s["alerts_feed"].get("unknown") or ALERTS_SITE_FAILED), unknown):
+            unknown_line += '<p class="feedwarn">Alerts unknown for %s: %s.</p>\n' % (" · ".join(links), _e(why))
+    for what, links in _site_links_by(lambda s: _unplaced_txt(_unplaced(s)), unplaced):
+        unknown_line += '<p class="feedwarn">%s: whether %s %s meant is unknown.</p>\n' % (
+            _e(what), " · ".join(links), "is" if len(links) == 1 else "are")
+    for what, links in _site_links_by(lambda s: _maybe_near_txt(_maybe_near(s)), maybe_near):
+        unknown_line += '<p class="feedwarn">%s %s.</p>\n' % (_e(what), " · ".join(links))
     if not distinct:
         if not _is_dict(feed) or not feed.get("ok"):
             # "no alerts" must never stand where the truth is "could not ask"
@@ -1024,8 +1045,9 @@ def _banner_html(run: dict, sites: List[dict]) -> str:
         elif unknown and len(unknown) == len(sites):
             none = ""
         else:
-            none = ('<p class="noalerts"><span class="dot"></span>No NWS alerts for %s.</p>\n'
-                    % ("the other sites" if unknown else "these sites"))
+            none = ('<p class="noalerts"><span class="dot"></span>No %sNWS alerts for %s.</p>\n'
+                    % ("other " if unplaced or maybe_near else "",
+                       "the other sites" if unknown else "these sites"))
         parts.append('<h2>NWS alerts</h2>\n%s%s%s%s</div>\n'
                      % (unknown_line, none, road_line, BANNER_DISCLAIMER_HTML))
         return "".join(parts)
@@ -1283,12 +1305,50 @@ def _alert_card_html(a: dict, rel: str, tz: str, s: Optional[dict] = None,
 
 # What stands in place of "no alerts" when the feed could not be read: unknown is not clear.
 ALERTS_UNKNOWN = "Alerts unknown: the NWS alert feed could not be read"
+# ... and when the feed was read, but the site's own step failed.
+ALERTS_SITE_FAILED = "the site could not be worked out this run"
 
 
 def _alerts_unknown(feed: Any) -> bool:
     """True for a feed status that says the alerts could not be had (not ok); False for a
     usable one and for none at all (a run dict without it: nothing is known about the feed)."""
     return _is_dict(feed) and not feed.get("ok")
+
+
+def _unknown_txt(feed: Any) -> str:
+    """Why a site's alerts are unknown: ``feed["unknown"]`` where the feed was read and only
+    this site has no answer, else ``ALERTS_UNKNOWN``."""
+    why = feed.get("unknown") if _is_dict(feed) else None
+    return "Alerts unknown: %s" % why if why else ALERTS_UNKNOWN
+
+
+def _unplaced(s: Any) -> List[str]:
+    """The names of the alerts that could not be placed for a site (``alerts_skipped``:
+    neither "at" nor "not at" is known for them), "unnamed" for one without a name."""
+    names = s.get("alerts_skipped") if _is_dict(s) else None
+    return [str(n or "unnamed") for n in names] if isinstance(names, (list, tuple)) else []
+
+
+def _unplaced_txt(names: Iterable[str]) -> str:
+    """"1 NWS alert could not be placed (Tornado Warning)"."""
+    names = list(names)
+    return "%d NWS alert%s could not be placed (%s)" % (
+        len(names), "" if len(names) == 1 else "s", ", ".join(sorted(set(names))))
+
+
+def _maybe_near(s: Any) -> List[str]:
+    """The names of the alerts that are not at a site, but may be near it
+    (``alerts_maybe_near``: the outline of a zone in a state on its map could not be had)."""
+    names = s.get("alerts_maybe_near") if _is_dict(s) else None
+    return [str(n or "unnamed") for n in names] if isinstance(names, (list, tuple)) else []
+
+
+def _maybe_near_txt(names: Iterable[str]) -> str:
+    """"1 NWS alert has no outline to draw (Blizzard Warning): it may be near"."""
+    names = list(names)
+    return "%d NWS alert%s no outline to draw (%s): %s may be near" % (
+        len(names), " has" if len(names) == 1 else "s have", ", ".join(sorted(set(names))),
+        "it" if len(names) == 1 else "they")
 
 
 def _alert_cards_html(s: dict, tz: str, gen: Optional[datetime] = None, feed: Any = None) -> str:
@@ -1308,10 +1368,20 @@ def _alert_cards_html(s: dict, tz: str, gen: Optional[datetime] = None, feed: An
                 copy = "from %s" % util.fmt_local(ref - timedelta(seconds=age), tz, "%H:%M %Z")
             except (OverflowError, ValueError):
                 pass            # an age no clock can show must not cost the site its alert cards
+    unplaced = ""
+    if _unplaced(s):
+        unplaced = ('<p class="unavail">%s: whether this site is meant is unknown.</p>\n'
+                    % _e(_unplaced_txt(_unplaced(s))))
+    if _maybe_near(s):
+        unplaced += '<p class="unavail">%s this site.</p>\n' % _e(_maybe_near_txt(_maybe_near(s)))
     if not at and not near:
         if unknown:
             return ('<h2>Alerts <span class="chip off">unknown</span></h2>\n'
-                    '<p class="unavail">%s.</p>\n' % ALERTS_UNKNOWN)
+                    '<p class="unavail">%s.</p>\n%s' % (_e(_unknown_txt(feed)), unplaced))
+        if unplaced:
+            return ('<h2>Alerts <span class="chip warn">incomplete</span></h2>\n%s'
+                    '<p class="unavail">No other NWS alerts at or near this site%s.</p>\n'
+                    % (unplaced, (" in the last good copy of the feed (%s)" % _e(copy)) if copy else ""))
         if copy:
             return ('<h2>Alerts <span class="chip warn">feed copy %s</span></h2>\n'
                     '<p class="unavail">No NWS alerts at or near this site in the last good copy of the feed '
@@ -1320,7 +1390,8 @@ def _alert_cards_html(s: dict, tz: str, gen: Optional[datetime] = None, feed: An
     parts = ['<h2>Alerts <span class="chip warn">%d at site · %d nearby</span>%s</h2>\n'
              % (len(at), len(near), (' <span class="chip warn">feed copy %s</span>' % _e(copy)) if copy else "")]
     if unknown:
-        parts.append('<p class="unavail">%s: the list below may be incomplete.</p>\n' % ALERTS_UNKNOWN)
+        parts.append('<p class="unavail">%s; the list below may be incomplete.</p>\n' % _e(_unknown_txt(feed)))
+    parts.append(unplaced)
     for a in at:
         parts.append(_guard("alert card", _alert_card_html, a, "AT", tz, s, gen))
     for a in near:
@@ -1669,19 +1740,24 @@ def _sun_html(s: dict, tz: str, gen: Optional[datetime] = None) -> str:
     twilight event from 30 min ago to 24 h ahead (``upcoming``, passed ones muted) — so at
     03:00 the coming dawn is listed, not tomorrow evening's. Times are rounded to the
     nearest minute here, at display (sun.py keeps sub-minute precision), and carry the
-    weekday when they fall on another local date than today's."""
+    weekday when they fall on another local date than today's, and their zone when it is
+    not the one the heading names (the days of a daylight-saving change)."""
     sun = s.get("sun")
     if not _is_dict(sun):
         return ""
     now = sun.get("now_local") if isinstance(sun.get("now_local"), datetime) else gen
     now = now if isinstance(now, datetime) else util.utcnow()
     today_date = util.to_local(now, tz).date()
+    zone = util.fmt_local(now, tz, "%Z")
 
     def t(dt: Any) -> str:
         if not isinstance(dt, datetime):
             return DASH
         loc = util.to_local(dt + timedelta(seconds=30), tz)
-        return loc.strftime("%H:%M" if loc.date() == today_date else "%a %H:%M")
+        txt = loc.strftime("%H:%M" if loc.date() == today_date else "%a %H:%M")
+        # across a daylight-saving change a time is in another zone than the heading names
+        name = loc.strftime("%Z")
+        return txt if name == zone else "%s %s" % (txt, name)
 
     today = sun.get("today") if _is_dict(sun.get("today")) else {}
     alt = _num(sun.get("sun_alt_deg"), 1)
@@ -1701,7 +1777,6 @@ def _sun_html(s: dict, tz: str, gen: Optional[datetime] = None) -> str:
                         _e(t(ev["dt"]))))
     if items:
         rows.append('<div class="sunrow"><span class="k">Next 24 h</span>%s</div>\n' % "".join(items))
-    zone = util.fmt_local(now, tz, "%Z")
     return '<h2>Sun &amp; twilight <span class="chip">times in %s</span></h2>\n%s' % (_e(zone), "".join(rows))
 
 
@@ -1780,7 +1855,8 @@ def _site_section_html(cfg, run: dict, s: dict, units: _Units, gen: datetime, ge
     parts.append(_guard("radar map", _map_html, cfg, run, s, tz, gen_ts))
     parts.append('</div>\n<div>\n')
     parts.append(_guard("current conditions", _now_html, s, units, tz))
-    parts.append(_guard("alerts", _alert_cards_html, s, tz, gen))
+    # with the state of the feed behind them: unreadable is "unknown", not "no alerts"
+    parts.append(_guard("alerts", _alert_cards_html, s, tz, gen, s.get("alerts_feed")))
     parts.append(_guard("road closures", _roads_html, cfg, run, s, tz, gen))
     parts.append('</div>\n</div>\n')
     if s.get("sun"):
@@ -2073,8 +2149,14 @@ def _problems(run: dict, cfg: Any = None) -> List[str]:
     if _is_dict(net):
         if net.get("exhausted"):
             probs.append("network: run budget of %s s used up" % _num(net.get("budget_s")))
+        # NOAA's radar host while the frame is current without it (IEM's): the frame's "note",
+        # not a problem, whichever way NOAA failed
+        radar = run.get("radar")
+        spare = (urlsplit(str(getattr(cfg, "mrms_url", None) or "")).hostname
+                 if _ok(radar) and not radar.get("stale") else None)
         for host in net.get("down_hosts") or []:
-            probs.append("network: %s unreachable" % host)
+            if host != spare:
+                probs.append("network: %s unreachable" % host)
     errors = run.get("errors") or []
     if errors:
         probs.append("%d error(s) logged in this run" % len(errors))
@@ -2108,13 +2190,15 @@ def _status_doc(cfg, run: dict) -> dict:
             continue
         slug, _ = _site_ident(s)
         maps = s.get("maps") if _is_dict(s.get("maps")) else {}
+        no_alerts = _alerts_unknown(s.get("alerts_feed"))
         sites[slug] = {
             "meta_ok": _ok(s.get("meta")),
             "obs_ok": _ok(s.get("obs")),
             "forecast_ok": _ok(s.get("forecast")),
             "hourly_ok": _ok(s.get("hourly")),
-            "alerts_at": len(s.get("alerts_at") or []),
-            "alerts_near": len(s.get("alerts_near") or []),
+            # null while the site's alerts are unknown: a 0 would read as "no alerts"
+            "alerts_at": None if no_alerts else len(s.get("alerts_at") or []),
+            "alerts_near": None if no_alerts else len(s.get("alerts_near") or []),
             "maps_ok": bool(maps) and all(_ok(m) for m in maps.values()),
         }
         if with_roads:

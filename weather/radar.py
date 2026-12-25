@@ -271,7 +271,7 @@ def find_latest_frame(cfg, now: Optional[datetime] = None) -> Optional[dict]:
     IEM writes a frame every 2 minutes, a few minutes behind real time, so the search
     starts at "now floored to an even minute, minus 4 min" and walks back one frame at a
     time (up to ``cfg.radar_max_back`` steps) with a HEAD per candidate (cheap; the frames
-    themselves are ~0.6 MB). ``http.head_ok`` answers True (there), False (a definite HTTP
+    themselves are 0.7 to 2.6 MB). ``http.head_ok`` answers True (there), False (a definite HTTP
     "not there": keep walking back) or None (no answer: stop at once and return None)."""
     return _probe_frames(cfg, now)[0]
 
@@ -318,7 +318,7 @@ def load_frame(cfg, cache) -> dict:
         meta, age = cache.get_any(MRMS_META_KEY)
         img = data = None
         if isinstance(meta, dict) and meta.get("url") == found["url"]:
-            # Same frame as last run (IEM lagging): reuse the bytes, spare the 0.6 MB GET.
+            # Same frame as last run (IEM lagging): reuse the bytes, spare the GET.
             data = cache.get_bytes(MRMS_LAST_KEY, ".png")
             if data is not None:
                 try:
@@ -363,8 +363,10 @@ def load_frame(cfg, cache) -> dict:
         log.warning("cached MRMS frame unusable: %s", e)
         return res
     log.info("using cached MRMS frame from %s (%s old)", meta.get("ts"), util.fmt_age(age))
-    res.update(ok=True, stale=True, ts=util.parse_iso(meta.get("ts")), url=meta.get("url"),
-               image=img)
+    ts = util.parse_iso(meta.get("ts"))
+    if ts is not None:          # the age of its echoes: a frame is minutes old when it is fetched
+        res["age_s"] = max(age, (util.utcnow() - ts).total_seconds())
+    res.update(ok=True, stale=True, ts=ts, url=meta.get("url"), image=img)
     return res
 
 
@@ -1449,7 +1451,7 @@ class SiteMap:
                 cap += " · " + util.fmt_local(ts, tz, "%H:%M %Z")
             lines.append((cap, col["text"]))
             if radar.get("stale"):
-                lines.append(("radar STALE (%s)" % util.fmt_age(radar.get("age_s")), col["warn"]))
+                lines.append(("radar STALE (%s old)" % util.fmt_age(radar.get("age_s")), col["warn"]))
         elif radar.get("ok"):
             lines.append((label + " (frame time unknown)", col["text"]))
         elif radar.get("not_applicable"):

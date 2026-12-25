@@ -13,7 +13,9 @@
   http on the same host when the request was http), never to an IP literal or localhost.
   A reply must be complete within a few attempt timeouts (``BODY_DEADLINE_FACTOR``) and
   stay under ``max_bytes`` (``MAX_BYTES`` by default); a 429, or a 503 with Retry-After, is
-  a refusal that is not retried and marks the host down for the run.
+  a refusal that is not retried and marks the host down for the run. The exception is such a
+  503 whose body says that only the address asked has a problem (``ONE_ADDRESS_PROBLEMS``: an
+  NWS forecast that has expired): that address fails at once and the host stays in use.
 * ``clock_offsets``: the server time (Date + Age) of each host's latest reply against this
   host's clock, for the run's wrong-clock guard (``vlba/clock.py``).
 * ``head_ok``: tri-state probe (True 2xx / False definite non-2xx / None no answer).
@@ -63,6 +65,17 @@ BODY_DEADLINE_FACTOR = 3
 ALARM_GRACE_S = 2.0                 # the signal backstop fires this long after the deadline
 MAX_REDIRECTS = 5                   # object stores and CDNs need one or two
 READ_CHUNK = 65536
+# Problem types (RFC 9457, the "type" of an application/problem+json body) of a 503 with
+# Retry-After that concerns the address asked and not the server, with our words for them.
+# api.weather.gov answers "Forecast Grid Expired" with Retry-After: 300 for the two forecasts
+# of a grid square whose last forecast is too old by its rules, while its other addresses
+# answer (Brewster's on 2026-12-24: taken for a refusal, it ended every site's requests to NWS
+# for that run).
+ONE_ADDRESS_PROBLEMS = {
+    "https://api.weather.gov/problems/ForecastGridExpired": "the forecast grid has expired",
+}
+PROBLEM_MAX_BYTES = 16384           # NWS's problem bodies are about 300 bytes
+PROBLEM_READ_S = 5.0                # and come with the headers: a later one is not waited for
 ERROR_URL_MAX = 120                 # characters of host/path quoted in an error text
 
 # Indirections so tests can drive the clock and skip the backoff without real waiting.
@@ -285,6 +298,28 @@ def _refusal(e: urllib.error.HTTPError) -> bool:
     return e.code == 429 or (e.code == 503 and bool(_header(e.headers, "Retry-After")))
 
 
+def _one_address_problem(e: urllib.error.HTTPError, url: str, until: float) -> Optional[str]:
+    """Our words for a refusal (``_refusal``) that is a 503 about the address asked only
+    (``ONE_ADDRESS_PROBLEMS``), else None: one whose body is late, cut short, too long or not
+    what its type says stays a refusal. The server's own text goes no further than the log.
+    ``until``: the reply's deadline (``_wall()``); no alarm may be armed."""
+    kind = (_header(e.headers, "Content-Type") or "").split(";")[0].strip().lower()
+    if e.code != 503 or kind != "application/problem+json" or e.fp is None:
+        return None
+    limit = min(PROBLEM_READ_S, until - _wall())
+    try:
+        with _alarm(limit):         # a silent server would hold one read for the socket timeout
+            body = _read_body(e.fp, url, _wall() + limit, limit, PROBLEM_MAX_BYTES)
+        problem = json.loads(body.decode("utf-8")).get("type")
+        why = ONE_ADDRESS_PROBLEMS.get(problem)
+    except Exception as err:  # noqa: BLE001 -- no usable body: a refusal
+        log.info("%s: the body of the HTTP 503 says nothing usable (%s)", _where(url), _errtext(err))
+        return None
+    if why is None:                 # the log is where another type of this kind would show up
+        log.info("%s: HTTP 503 with the problem type %.120r", _where(url), problem)
+    return why
+
+
 def _mark_refused(url: str, e: urllib.error.HTTPError) -> None:
     """A refusal is not retried: the host is skipped for the rest of the run (only inside a
     run) and the request is not repeated before the next one."""
@@ -472,8 +507,9 @@ def _exchange(url: str, headers: Dict[str, str], method: str, timeout: float, ma
     must arrive within ``_reply_deadline`` of the attempt timeout (``_Overrun`` otherwise);
     the server time of every reply, an HTTP error status included, is noted for the clock
     guard. Raises urllib's ``HTTPError`` for a non-2xx answer, ``_Refused`` for a URL or
-    redirect that is not allowed, ``HttpError`` for a body over ``max_bytes``, and the
-    transport's own exceptions."""
+    redirect that is not allowed, ``HttpError`` for a body over ``max_bytes`` and for a
+    refusal that concerns this address only (``_one_address_problem``; a HEAD has no body to
+    say so), and the transport's own exceptions."""
     why = _url_problem(url)
     if why:
         raise _Refused("%s: %s" % (_where(url), why))
@@ -493,6 +529,11 @@ def _exchange(url: str, headers: Dict[str, str], method: str, timeout: float, ma
                 status = getattr(r, "status", None) or 200
                 body = _read_body(r, url, until, limit, max_bytes) if read_body else None
                 return status, body, getattr(r, "headers", None)
+    except urllib.error.HTTPError as e:
+        why = _one_address_problem(e, url, until) if read_body and _refusal(e) else None
+        if why:
+            raise HttpError("%s: %s (HTTP %d)" % (_where(url), why, e.code), status=e.code) from e
+        raise
     except _Overrun as e:
         if str(e) == "reply deadline passed":
             raise _Overrun("%s: reply not complete after %.0f s" % (_where(url), limit)) from None
@@ -515,13 +556,14 @@ def _request(url: str, cfg, headers: Dict[str, str], method: str, timeout: Optio
     (e.g. 304) is returned as ``(code, None, headers)`` instead of raised. Retries transport
     errors and 5xx with a short backoff; other 4xx fail at once, and a 429 (or a 503 with
     Retry-After) is a refusal: not retried, the host is skipped for the rest of the run. A
-    URL that is not http(s), an invalid URL, a refused redirect or a body over
-    ``max_bytes`` fail at once without marking the host down; a reply not complete within
-    its deadline fails at once and marks the host down. Inside a run each attempt first
-    checks the budget and the circuit breaker (``HttpSkipped`` without touching the
-    network), its timeout is capped by the budget left, and a transport failure on the last
-    attempt marks the host down. Every failure is raised as ``HttpError`` (with ``status``
-    when the server answered), whose text names the URL's host and path only."""
+    URL that is not http(s), an invalid URL, a refused redirect, a body over ``max_bytes``
+    or a refusal that concerns this address only (``ONE_ADDRESS_PROBLEMS``) fail at once without
+    marking the host down; a reply not complete within its deadline fails at once and marks
+    the host down. Inside a run each attempt first checks the budget and the circuit breaker
+    (``HttpSkipped`` without touching the network), its timeout is capped by the budget left,
+    and a transport failure on the last attempt marks the host down. Every failure is raised
+    as ``HttpError`` (with ``status`` when the server answered), whose text names the URL's
+    host and path only."""
     timeout = cfg.http_timeout if timeout is None else timeout
     retries = cfg.http_retries if retries is None else retries
     last: Optional[BaseException] = None
@@ -548,7 +590,7 @@ def _request(url: str, cfg, headers: Dict[str, str], method: str, timeout: Optio
             log.warning("%s %s: %s", method, url, e)
             _mark_down(url, e)
             raise
-        except HttpError as e:                  # refused URL or redirect, body over the cap
+        except HttpError as e:      # refused URL or redirect, body over the cap, this address only
             log.warning("%s %s: %s", method, url, e)
             raise
         except (_httpclient.InvalidURL, UnicodeError) as e:
@@ -575,8 +617,9 @@ def get_bytes(url: str, cfg, accept: Optional[str] = None, timeout: Optional[flo
               retries: Optional[int] = None, method: str = "GET", max_bytes: int = MAX_BYTES) -> bytes:
     """GET ``url`` and return the body. Retries transient failures (transport errors incl.
     ``http.client.HTTPException``, and 5xx) with a short backoff; 4xx fail immediately, a
-    429 (or a 503 with Retry-After) also marks the host down. A body over ``max_bytes``
-    fails. Every failure is raised as ``HttpError``.
+    429 (or a 503 with Retry-After) also marks the host down, unless that 503 concerns this
+    address only (``ONE_ADDRESS_PROBLEMS``). A body over ``max_bytes`` fails. Every failure
+    is raised as ``HttpError``.
 
     Inside a run (see ``begin_run``) each attempt first checks the budget and the circuit
     breaker (``HttpSkipped`` without touching the network), its timeout is capped by the
@@ -866,7 +909,7 @@ def cached_json(cfg, cache: Cache, key: str, url: str, ttl: float, max_stale: fl
     try:
         fresh = get_json(url, cfg, accept=accept)
         if validate is not None and not validate(fresh):
-            raise HttpError("unexpected payload shape from %s" % url)
+            raise HttpError("unexpected payload shape from %s" % _where(url))
     except HttpError as e:
         err = str(e)
         skipped = isinstance(e, HttpSkipped)
@@ -956,12 +999,12 @@ def cached_bytes(cfg, cache: Cache, key: str, url: str, ttl: float, max_stale: f
                 url, cfg, etag=etag, last_modified=last_mod, accept=accept)
         if status == 304:
             if body is None:
-                raise HttpError("HTTP 304 for %s without a cached copy" % url)
+                raise HttpError("HTTP 304 for %s without a cached copy" % _where(url))
             fresh = body
         elif not isinstance(fresh, (bytes, bytearray)):
-            raise HttpError("no body from %s (HTTP %s)" % (url, status))
+            raise HttpError("no body from %s (HTTP %s)" % (_where(url), status))
         elif validate is not None and not validate(fresh):
-            raise HttpError("unexpected payload shape from %s" % url)
+            raise HttpError("unexpected payload shape from %s" % _where(url))
     except HttpError as e:
         err = str(e)
         skipped = isinstance(e, HttpSkipped)

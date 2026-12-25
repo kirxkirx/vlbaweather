@@ -14,14 +14,16 @@ alert feed and zone outlines, the MRMS frame, and the per-site NWS products. One
 4. GLM lightning: the granules of the last ``VLBA_GLM_WINDOW_MIN`` minutes from GOES-East
    and GOES-West (once; both satellites, every site uses the ones that see it);
 5. per antenna: point metadata, observation (plus the station's distance and height
-   relative to the antenna, and the raw present-weather / precipitation fields), the 7-day,
-   hourly and raw gridpoint forecasts, sun altitude and times, the alerts AT / NEAR the
-   site, the radar ring check (MRMS, or the NWS composite for a site outside the MRMS
-   grid, fetched here; where the ring shows an echo, also on the frames before the newest,
-   so a run confirms an echo on consecutive scans by itself), the GLM view, the verdict
-   (``vlba.decision``, with the holds and streak of the state file), and the two theme
-   maps with the rings and flashes drawn;
-6. the state file, ``index.html`` and ``status.json``.
+   relative to the antenna, and the raw present-weather / precipitation fields), the raw
+   gridpoint forecast, sun altitude and times, the alerts AT / NEAR the site, the radar ring
+   check (MRMS, or the NWS composite for a site outside the MRMS grid, fetched here; where
+   the ring shows an echo, also on the frames before the newest, so a run confirms an echo
+   on consecutive scans by itself), the GLM view, the verdict (``vlba.decision``, with the
+   holds and streak of the state file), and the two theme maps with the rings and flashes
+   drawn;
+6. the state file; the 7-day and hourly forecasts of every antenna (shown, read by no
+   check, so they get what the verdicts leave of the network budget); ``index.html`` and
+   ``status.json``.
 
 Exit status 0 even when every source is down (cron must keep publishing whatever there
 is); 2 for a configuration error, 1 when the output or cache directory cannot be written.
@@ -48,6 +50,7 @@ if HERE not in sys.path:
 
 from weather import pipeline as mwp                     # noqa: E402  the base generator's run steps
 from weather import alerts, geo, http, nws, sun, util   # noqa: E402
+from weather import page as wp                         # noqa: E402
 from weather.config import parse_sites                  # noqa: E402
 from vlba import decision, frames, glm, gridpoint, maps, mrms, nwsradar, page, radarcheck   # noqa: E402
 from vlba.config import VlbaConfig, parse_event_names   # noqa: E402
@@ -93,9 +96,9 @@ WEATHER_HISTORY = 12            # recent reports fetched to tell the two apart
 # API serves St. Croix's TISX about 40 min late, so at the :30 runs its newest report there
 # was 97 min old and the check read "no data"). When NWS has no report with weather of the
 # last 90 min from the stations (an hourly station's next one is overdue there, or its records
-# came back blank), their METARs are asked for at aviationweather.gov (cfg.metar_url), which
-# has them minutes after they are made; a station without METARs (Kitt Peak's QSBA3) costs a
-# request that is answered 204, nothing.
+# came back blank), or none of the nearest one's and no rain, their METARs are asked for at
+# aviationweather.gov (cfg.metar_url), which has them minutes after they are made; a station
+# without METARs (Kitt Peak's QSBA3) costs a request that is answered 204, nothing.
 WEATHER_REPORT_MAX_AGE_MIN = 120
 WEATHER_REPORT_FRESH_MIN = 90
 METAR_TIMEOUT_S = 15            # per attempt, one retry: a fallback must not hold up the run
@@ -326,11 +329,6 @@ def _metar_props(m: Any) -> Optional[Dict[str, Any]]:
             if plh else None, "source": "aviationweather.gov"}
 
 
-def _metar_host(cfg) -> str:
-    """The host of ``cfg.metar_url``, the only part of it that public text names."""
-    return http._host(cfg.metar_url) or "the METAR server"
-
-
 def _metar_reports(cfg, stations: List[str], seen: Optional[set] = None):
     """``({station: [report properties, newest first]}, why they could not be had | None)``:
     the METARs of ``stations`` of the last ``WEATHER_REPORT_MAX_AGE_MIN`` from
@@ -342,7 +340,7 @@ def _metar_reports(cfg, stations: List[str], seen: Optional[set] = None):
     ids = [s for s in stations if isinstance(s, str) and re.fullmatch(r"[A-Z0-9]{3,5}", s)]
     if not cfg.metar_url or not ids:
         return {}, None
-    host = _metar_host(cfg)
+    host = page.metar_host(cfg)
     url = "%s?ids=%s&format=json&hours=%d" % (cfg.metar_url, ",".join(ids), -(-WEATHER_REPORT_MAX_AGE_MIN // 60))
     try:
         body = http.get_bytes(url, cfg, accept="application/json", timeout=METAR_TIMEOUT_S, retries=1)
@@ -612,7 +610,7 @@ def _precip_report(cfg, cache, site: dict, station: dict, obs: dict) -> Dict[str
                  and not any(fresh(a["t"]) and (a["q"] == home or a["kind"] == "wet") for a in got))
     if newest is None or not fresh(newest) or home_open:
         # NWS has nothing as new as it should be: aviationweather.gov's METARs of the stations
-        host, seen = _metar_host(cfg), set()
+        host, seen = page.metar_host(cfg), set()
         try:
             metars, failed = _metar_reports(cfg, checked, seen=seen)
         except Exception as e:      # noqa: BLE001 - an odd answer costs the fallback, never NWS's reports
@@ -702,20 +700,14 @@ def _raw_observation(cache, site: dict, obs: dict, precip: Optional[dict] = None
 
 
 # ---- radar per site --------------------------------------------------------------------------
-def _in_mrms_grid(cfg, site: dict, frame=None) -> bool:
-    """Whether the site's radar is the MRMS frame: its map reaches into the grid. Without a
-    map frame (none could be worked out) the site's own position decides: the MRMS scan of a
-    point outside the grid finds no cell and would read "no echo" (Mauna Kea, St. Croix)."""
+def _in_mrms_grid(site: dict) -> bool:
+    """Whether the site's radar is the MRMS frame: the site lies in the grid. Its map does not
+    decide: the MRMS scan of a point outside the grid finds no cell and would read "no echo"
+    (Mauna Kea, St. Croix), and a map of 320 miles around St. Croix reaches into the grid."""
     try:
-        if frame is None:
-            frame = geo.MapFrame(site["lat"], site["lon"], cfg.map_km, cfg.map_px, cfg.tile_zoom)
-        return geo.bbox_intersects(tuple(frame.bbox), geo.MRMS_BBOX)
-    except Exception:           # noqa: BLE001
-        left, bottom, right, top = geo.MRMS_BBOX
-        try:
-            return left <= float(site["lon"]) <= right and bottom <= float(site["lat"]) <= top
-        except (KeyError, TypeError, ValueError):
-            return False        # the island branch then has no frame either: its check reads no data
+        return geo.mrms_covers(float(site["lat"]), float(site["lon"]))
+    except (KeyError, TypeError, ValueError):
+        return False            # the island branch then has no frame either: its check reads no data
 
 
 def _radar_coverage(cfg, run: dict, domain: str, frame_ts, sites: List[dict], what: str,
@@ -954,7 +946,7 @@ def _radar_for_site(cfg, cache, run: dict, site: dict, frame, frame_res: dict,
     whether the frames before it could be examined)."""
     slug = site["slug"]
     lat, lon = site["lat"], site["lon"]
-    in_grid = _in_mrms_grid(cfg, site, frame)
+    in_grid = _in_mrms_grid(site)
     if in_grid:
         # age_s: the age of the copy, which a reused frame is at least as old as
         check: Dict[str, Any] = {"available": False, "stale": bool(frame_res.get("stale")), "source": "MRMS",
@@ -1179,8 +1171,6 @@ def _run_site(cfg, cache, run: dict, site: dict, feed: dict, frame_res: dict, gl
     if not isinstance(obs, dict):
         obs = mwp._obs_fallback(run["errors"][-1] if obs is None and run["errors"] else
                                 "%sobservation returned %s instead of a dict" % (label, type(obs).__name__))
-    forecast = _source(run, label + "forecast", mwp._forecast_fallback, nws.forecast, cfg, cache, site, meta)
-    hourly = _source(run, label + "hourly forecast", mwp._hourly_fallback, nws.hourly, cfg, cache, site, meta)
     grid = _source(run, label + "gridpoint forecast", _gridpoint_fallback, gridpoint.fetch, cfg, cache, site, meta)
     n_errors = len(run["errors"])
     station = _step(run, label + "station", _station_info, cfg, cache, site, obs, grid.get("elevation_m"))
@@ -1237,15 +1227,15 @@ def _run_site(cfg, cache, run: dict, site: dict, feed: dict, frame_res: dict, gl
 
     sun_info = None
     sun_up = None
-    if cfg.show_sun:
-        sun_info = _step(run, label + "sun times", sun.sun_summary, site["lat"], site["lon"], tz)
-        if not isinstance(sun_info, dict):
-            sun_info = None
-        else:
-            try:
-                sun_up = float(sun_info.get("sun_alt_deg")) >= sun.ALT_SUNRISE
-            except (TypeError, ValueError):
-                sun_up = None
+    # worked out without the row too (WEATHER_SHOW_SUN=0): the summary's sun marks and the
+    # page's start theme need it
+    sun_now = _step(run, label + "sun times", sun.sun_summary, site["lat"], site["lon"], tz)
+    if isinstance(sun_now, dict):
+        sun_info = sun_now if cfg.show_sun else None
+        try:
+            sun_up = float(sun_now.get("sun_alt_deg")) >= sun.ALT_SUNRISE
+        except (TypeError, ValueError):
+            sun_up = None
 
     frame = _step(run, label + "map frame", geo.MapFrame, site["lat"], site["lon"], cfg.map_km, cfg.map_px,
                   cfg.tile_zoom)
@@ -1274,7 +1264,9 @@ def _run_site(cfg, cache, run: dict, site: dict, feed: dict, frame_res: dict, gl
 
     entry: Dict[str, Any] = {
         "site": site, "slug": slug, "tz": tz, "meta": meta, "obs": obs, "obs_station": station, "obs_raw": raw,
-        "forecast": forecast, "hourly": hourly, "gridpoint": grid, "sun": sun_info, "sun_up": sun_up,
+        # (the two text forecasts: _text_forecasts, after the last antenna)
+        "forecast": mwp._forecast_fallback(NOT_FETCHED), "hourly": mwp._hourly_fallback(NOT_FETCHED),
+        "gridpoint": grid, "sun": sun_info, "sun_up": sun_up,
         "alerts_feed": {k: feed.get(k) for k in ("ok", "stale", "error", "age_s")},
         "alerts_at": at, "radar_check": radar_bits["check"], "island_radar": radar_bits["island"],
         "glm": glm_view,
@@ -1282,13 +1274,18 @@ def _run_site(cfg, cache, run: dict, site: dict, feed: dict, frame_res: dict, gl
     # an alert the classification could not place (bad coordinates): the check reads the list
     skipped = split.get("skipped")
     entry["alerts_skipped"] = list(skipped) if isinstance(skipped, (list, tuple)) else []
+    if entry["alerts_skipped"]:
+        run["errors"].append("%s%d alert(s) could not be placed (%s): whether the site is meant is unknown" % (
+            label, len(entry["alerts_skipped"]), ", ".join(sorted({str(e or "unnamed") for e in entry["alerts_skipped"]}))))
     if not classified:
         # no classification is no answer: "none in effect" would be a guess at every site
         entry["alerts_feed"] = {"ok": False, "stale": True, "error": "alert classification failed",
-                                "age_s": feed.get("age_s")}
+                                "age_s": feed.get("age_s"),
+                                "unknown": "the alerts could not be sorted for this site" if feed.get("ok") else None}
     elif gap and feed.get("ok"):
         # the site's own state is not in the alert query: its warnings were never fetched
-        entry["alerts_feed"] = {"ok": False, "stale": True, "error": gap, "age_s": feed.get("age_s")}
+        entry["alerts_feed"] = {"ok": False, "stale": True, "error": gap, "age_s": feed.get("age_s"),
+                                "unknown": "the alert query leaves out the site's state or territory"}
     if entry["island_radar"] is None:
         del entry["island_radar"]
     entry["clock"] = run.get("clock")              # clock guard
@@ -1301,31 +1298,58 @@ def _run_site(cfg, cache, run: dict, site: dict, feed: dict, frame_res: dict, gl
         notes += mwp._radar_coverage_notes(frame, frame_res)
     # flashes from a partial window are real flashes: drawn, with the key saying so
     glm_data = bool(glm_view.get("available") or glm_view.get("partial"))
+    span = decision.glm_span(glm_view, now)         # the newest minutes may not have been published
+    glm_txt = "GLM flashes, %s%s" % ("%s to %s UTC" % span if span else "last %s min" % (
+        glm_view.get("window_min") or cfg.glm_window_min), " (partial data)" if glm_view.get("partial") else "")
     overlay = {"radar_km": None if radar_bits["check"].get("off") else float(cfg.radar_km),
                "glm_km": float(cfg.glm_km) if cfg.check_enabled("glm") and glm_view.get("covered", True) else None,
                "flashes": list(glm_view.get("flashes_on_map") or []) if glm_data else [],
-               "glm_label": "GLM flashes, last %s min%s" % (
-                   glm_view.get("window_min") or cfg.glm_window_min,
-                   " (partial data)" if glm_view.get("partial") else "") if glm_data else None}
+               "glm_label": glm_txt if glm_data else None}
     rendered = _render_maps(cfg, cache, run, site, tz, radar_bits["render"], at + candidates, notes, overlay,
                             pending=pending_maps)
     drawn = rendered["drawn"]
     rendered_any = any(m.get("ok") for m in rendered["maps"].values())
     near = [a for a in candidates if _hashable(a.get("id")) and a.get("id") in drawn] if rendered_any \
         else list(candidates)
-    entry.update({"alerts_near": near, "alerts_drawn_ids": sorted(drawn, key=str), "maps": rendered["maps"],
-                  "map_notes": rendered["notes"]})
+    # not at the site, but the outline that would say whether it is near could not be had: the
+    # page says so; the verdict asks only whether a warning is AT the site
+    maybe = [str(a.get("event") or "unnamed") for a in (split.get("maybe_near") or [])
+             if not any(a is n for n in near)]
+    if maybe:
+        run["errors"].append("%s%d alert(s) without the outline of a zone (%s): they may be near the site" % (
+            label, len(maybe), ", ".join(sorted(set(maybe)))))
+    entry.update({"alerts_near": near, "alerts_maybe_near": maybe, "alerts_drawn_ids": sorted(drawn, key=str),
+                  "maps": rendered["maps"], "map_notes": rendered["notes"]})
     v = entry["verdict"] or {}
-    log.info("%s: %s%s | obs %s (%s), forecast %s, hourly %s, gridpoint %s, radar %s, GLM %s, alerts AT %d / "
-             "NEAR %d, sun %s, maps %s",
+    log.info("%s: %s%s | obs %s (%s), gridpoint %s, radar %s, GLM %s, alerts AT %d / NEAR %d, sun %s, maps %s",
              slug, v.get("status", "no verdict"), " (%s)" % "; ".join(v.get("reasons") or []) if v.get("reasons") else "",
-             mwp._short(obs), (station or {}).get("id") or "-", mwp._short(forecast), mwp._short(hourly),
-             mwp._short(grid), _radar_word(entry["verdict"], radar_bits["check"]),
+             mwp._short(obs), (station or {}).get("id") or "-", mwp._short(grid),
+             _radar_word(entry["verdict"], radar_bits["check"]),
              ("%d flash(es)%s" % (int(glm_view.get("count_window") or 0), "" if glm_view.get("available")
                                   else " (partial)")) if glm_data else "n/a",
              len(at), len(near), "up" if sun_up else ("down" if sun_up is False else "?"),
              "/".join("%s %s" % (t, "ok" if m["ok"] else "FAILED") for t, m in rendered["maps"].items()))
     return entry
+
+
+NOT_FETCHED = "not fetched"
+
+
+def _text_forecasts(cfg, cache, run: dict) -> None:
+    """The 7-day and the hourly forecast of every antenna. The page shows them and no check
+    reads them, so they come after the last antenna's verdict: a slow NWS office then spends
+    what is left of the run's network budget, not the verdict inputs of the antennas behind
+    its own (always the same ones, at the end of the list)."""
+    for entry in run["sites"]:
+        if entry["forecast"].get("error") != NOT_FETCHED:
+            continue                    # the placeholder of an antenna that failed
+        site, meta, label = entry["site"], entry["meta"], "%s " % entry["slug"]
+        entry["forecast"] = _source(run, label + "forecast", mwp._forecast_fallback, nws.forecast, cfg, cache,
+                                    site, meta)
+        entry["hourly"] = _source(run, label + "hourly forecast", mwp._hourly_fallback, nws.hourly, cfg, cache,
+                                  site, meta)
+        log.info("%s: forecast %s, hourly %s", entry["slug"], mwp._short(entry["forecast"]),
+                 mwp._short(entry["hourly"]))
 
 
 def _site_placeholder(cfg, site: dict, error: str) -> Dict[str, Any]:
@@ -1337,7 +1361,7 @@ def _site_placeholder(cfg, site: dict, error: str) -> Dict[str, Any]:
                   "radar_check": {"available": False, "error": error},
                   "glm": {"covered": True, "available": False, "error": error},
                   "verdict": None, "sun_up": None,
-                  "alerts_feed": {"ok": False, "stale": True, "error": error}})
+                  "alerts_feed": {"ok": False, "stale": True, "error": error, "unknown": wp.ALERTS_SITE_FAILED}})
     return entry
 
 
@@ -1472,7 +1496,7 @@ def _run_locked(cfg, skip_radar: bool) -> Dict[str, Any]:
     frame_res = mwp._load_radar(cfg, cache, run, skip_radar, frames.load)
     mrms_file = frame_res.pop("file", None)     # NOAA's file the frame was made from, if it was
     run["radar"] = {k: v for k, v in frame_res.items() if k != "image"}
-    conus = [s for s in cfg.sites if _in_mrms_grid(cfg, s)]
+    conus = [s for s in cfg.sites if _in_mrms_grid(s)]
     if cfg.radar_coverage and frame_res.get("ok") and frame_res.get("image") is not None and conus:
         _radar_coverage(cfg, run, "CONUS", frame_res.get("ts"), conus, "radar coverage (MRMS CONUS)",
                         reused=bool(frame_res.get("stale")), file=mrms_file)
@@ -1532,6 +1556,7 @@ def _run_locked(cfg, skip_radar: bool) -> Dict[str, Any]:
         # the path is in the log (save_state's warning); the page and status.json are public
         run["errors"].append("state file not written (%s): the radar confirmation and the holds do not "
                              "carry over to the next run" % _state_error_text(err))
+    _step(run, "text forecasts", _text_forecasts, cfg, cache, run)
 
     net = _step(run, "network status", http.run_status)
     run["network"] = net if isinstance(net, dict) else None
